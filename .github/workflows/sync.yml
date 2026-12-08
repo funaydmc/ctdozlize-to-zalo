@@ -1,7 +1,7 @@
 name: Follow upstream releases
 on:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '23 1 * * *'
   workflow_dispatch:
 permissions:
   contents: write
