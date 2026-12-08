@@ -1,0 +1,41 @@
+name: Follow upstream releases
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency: upstream-sync
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install Pillow
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=ctdoteam1110/ctdozlite
+          tag=$(gh api repos/$upstream/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          branch=unofficial/$tag
+          if gh release view "$tag+unofficial" >/dev/null 2>&1; then exit 0; fi
+          if git ls-remote --heads origin "$branch" | grep -q .; then
+            runs=$(gh run list -w ci-release.yml -b "$branch" -L 1 --json status --jq 'length')
+            if [[ $runs == 1 ]]; then exit 0; fi
+          else
+            git fetch --depth=1 --no-tags https://github.com/$upstream.git "refs/tags/$tag"
+            sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+            git read-tree --reset -u "$sha"
+            git restore --source=HEAD --staged --worktree .github
+            python .github/brand/apply.py
+            git config user.name github-actions[bot]
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -A
+            git commit -m "Zalo Unofficial from $upstream@$sha"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh workflow run ci-release.yml --ref "$branch" -f version="$tag" -f publish=true
