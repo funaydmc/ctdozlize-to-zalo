@@ -992,6 +992,13 @@ pub mod lucide {
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
+    pub const PRINTER: &str = "\u{e141}";
+    pub const ROTATE_CCW: &str = "\u{e148}";
+    pub const ROTATE_CW: &str = "\u{e149}";
+    pub const FLIP_HORIZONTAL: &str = "\u{e35e}";
+    pub const FLIP_VERTICAL: &str = "\u{e360}";
+    pub const UNDO_2: &str = "\u{e2a1}";
+    pub const FRAME: &str = "\u{e291}";
 }
 
 pub(super) fn draw_lucide_icon(
@@ -1071,7 +1078,37 @@ pub(super) fn draw_icon_settings(painter: &egui::Painter, center: Pos2, size: f3
     draw_lucide_icon(painter, center, lucide::SETTINGS, size, color);
 }
 pub(super) fn draw_icon_feed(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    draw_lucide_icon(painter, center, lucide::NEWSPAPER, size, color);
+    let w = (size * 0.78).max(10.0);
+    let h = (size * 0.82).max(10.0);
+    let sw = (size * 0.085).clamp(1.3, 1.8);
+    let card = Rect::from_center_size(center, Vec2::new(w, h));
+    painter.rect_stroke(card, Rounding::same(3.0), Stroke::new(sw, color));
+    let pad_x = w * 0.20;
+    let left = card.left() + pad_x;
+    let right = card.right() - pad_x;
+    let y1 = card.top() + h * 0.30;
+    let y2 = card.top() + h * 0.52;
+    let y3 = card.top() + h * 0.74;
+    painter.line_segment([Pos2::new(left, y1), Pos2::new(right, y1)], Stroke::new(sw, color));
+    painter.line_segment([Pos2::new(left, y2), Pos2::new(right, y2)], Stroke::new(sw, color));
+    painter.line_segment(
+        [Pos2::new(left, y3), Pos2::new(left + (right - left) * 0.62, y3)],
+        Stroke::new(sw, color),
+    );
+}
+
+pub(super) fn draw_icon_hourglass(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = (size * 0.32).max(4.0);
+    let hh = (size * 0.42).max(5.5);
+    let sw = (size * 0.095).clamp(1.3, 1.8);
+    let top_l = Pos2::new(center.x - hw, center.y - hh);
+    let top_r = Pos2::new(center.x + hw, center.y - hh);
+    let bot_l = Pos2::new(center.x - hw, center.y + hh);
+    let bot_r = Pos2::new(center.x + hw, center.y + hh);
+    painter.line_segment([top_l, top_r], Stroke::new(sw, color));
+    painter.line_segment([bot_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_r, bot_l], Stroke::new(sw, color));
 }
 
 pub(super) fn draw_icon_drawer(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
@@ -1478,11 +1515,6 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
-}
-
-#[allow(dead_code)]
-pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
-    setup_custom_fonts_with_choice(ctx, "default");
 }
 
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
