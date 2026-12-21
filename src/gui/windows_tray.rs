@@ -169,7 +169,7 @@ impl Tray {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 CLASS,
-                w!("ctdozlite"),
+                w!("Zalo Unofficial"),
                 WS_POPUP,
                 0,
                 0,
@@ -228,7 +228,7 @@ impl Tray {
         add_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         add_data.hIcon = self.icon;
         add_data.uCallbackMessage = TRAY_MESSAGE;
-        add_data.szTip = wide_text("ctdozlite");
+        add_data.szTip = wide_text("Zalo Unofficial");
         // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &add_data) == 0 {
@@ -241,7 +241,7 @@ impl Tray {
             }
             let mut tip_data = icon_data(self.hwnd);
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
-            tip_data.szTip = wide_text("ctdozlite");
+            tip_data.szTip = wide_text("Zalo Unofficial");
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
             true
         }
@@ -252,11 +252,16 @@ impl Tray {
         self.callbacks.action.take()
     }
 
-    /// Ask Windows to show a private message alert under the tray icon.
-    pub(super) fn notify(&self, body: &str) -> bool {
+    /// Ask Windows to show a message alert under the tray icon with explicit title and body.
+    pub(super) fn notify_with_title(&self, title: &str, body: &str) -> bool {
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_INFO;
-        data.szInfoTitle = wide_text("ctdozlite");
+        let effective_title = if title.trim().is_empty() {
+            "Zalo Unofficial"
+        } else {
+            title
+        };
+        data.szInfoTitle = wide_text(effective_title);
         data.szInfo = wide_text(body);
         data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
         // SAFETY: The window still owns this icon and data lives through the call.

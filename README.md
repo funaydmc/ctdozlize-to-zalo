@@ -23,17 +23,20 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.1.6
+## Có gì mới trong v0.1.9
 
-v0.1.6 hỗ trợ nhập bản sao lưu Zalo Desktop (`V2`), đồng bộ hai chiều hộp thư Ưu tiên / Khác, xem bản đồ tin nhắn vị trí, sửa 5 lỗi giao diện/ảnh/RAM khởi động ([#215](https://github.com/ctdoteam1110/ctdozlite/issues/215)–[#218](https://github.com/ctdoteam1110/ctdozlite/issues/218), [#245](https://github.com/ctdoteam1110/ctdozlite/issues/245)) cùng hàng loạt cải tiến độ ổn định trên Windows, Linux và macOS. Lưu ý: một số hình ảnh quá 14 ngày sẽ bị xoá khỏi CDN tạm của Zalo (HTTP `404`) và chỉ xem lại được từ bộ đệm cục bộ, bản sao lưu Zalo Desktop hoặc zCloud.
+- **Ổn định ([`v0.1.9`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9) — mới nhất cho mọi người dùng):**
+  - **Tin nhắn thoại (Voice) native, Cài đặt mới, Nhãn dán/Emoji nổi & gợi ý `:emoji` shortcode (`#285`, [#318](https://github.com/ctdoteam1110/ctdozlite/pull/318)):** Ghi âm/gửi/phát tin thoại tốc độ `1x`–`2x`, giao diện Cài đặt theo nhóm thẻ, popover Nhãn dán & Emoji nổi và gợi ý `:emoji` kèm đồng bộ vòng đời bản nháp/trả lời.
+  - **Sao chép ảnh clipboard (`#306`), lưới album mosaic (`#280`), zoom `±25%` ([#282](https://github.com/ctdoteam1110/ctdozlite/pull/282)) & Tiếng Việt / English (`#261`):** Copy ảnh bitmap/PNG bằng `Ctrl+C`, lưu toàn bộ album và chuyển ngôn ngữ bền vững qua restart.
+  - **Cửa sổ không viền Win32 DWM Windows 11 ([#293](https://github.com/ctdoteam1110/ctdozlite/pull/293)) & loạt bản vá Windows (`#301`–`#304`, `#309`, `#314`):** Bo góc hệ thống, Snap Layouts, hit-test mượt, thông báo tray giữ đủ nội dung/avatar, đồng bộ trạng thái đã đọc `seenv2` thời gian thực và chẩn đoán OpenGL/Win32 SEH.
+  - **Hoàn thiện desktop Linux Wayland/X11/GNOME ([#311](https://github.com/ctdoteam1110/ctdozlite/pull/311), [#312](https://github.com/ctdoteam1110/ctdozlite/pull/312), [#313](https://github.com/ctdoteam1110/ctdozlite/pull/313), [#316](https://github.com/ctdoteam1110/ctdozlite/pull/316), [#317](https://github.com/ctdoteam1110/ctdozlite/pull/317), [#323](https://github.com/ctdoteam1110/ctdozlite/pull/323), [#324](https://github.com/ctdoteam1110/ctdozlite/pull/324)) & nền tảng video native ([#320](https://github.com/ctdoteam1110/ctdozlite/pull/320)–[#322](https://github.com/ctdoteam1110/ctdozlite/pull/322)):** Theme "Hệ thống" theo OS, gom nhóm thông báo D-Bus + avatar, mở cửa sổ từ tray, Wayland `app_id`, chống treo khi thoát Wayland/mất X11 và tách crate thu/giải mã video native. Xem chi tiết tại [Changelog v0.1.9](CHANGELOG.md#019---2026-12-21).
+- *Các bản phát hành trước ([`v0.1.8`](CHANGELOG.md#018---2026-12-15) · [`v0.1.7`](CHANGELOG.md#017---2026-12-12) · [`v0.1.6`](CHANGELOG.md#016---2026-12-08)):* Nâng cấp gọi thoại/video OpenH264 native & in ảnh trực tiếp (`#277`), Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), mã hóa `session_vault`, SQLite v8 đa tài khoản và trình xem trước 40+ định dạng.
 
-Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.6](CHANGELOG.md#016---2026-12-08).
+## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.1.8`)
 
-## ⚡ Hiệu năng thực tế (`v0.1.4`)
-
-| Chỉ số (Windows 11, `--release`) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
+| Chỉ số (Windows 11) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~156 MB** *(Private: ~62 – 80 MB, tiết kiệm >91%)* |
+| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~97 MB** *(v0.1.7 / v0.1.8; tiết kiệm >94%)* |
 | **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
 | **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
 | **Khởi động cửa sổ** | 2,5 – 4,0 giây | **~0,04 – 0,15 giây** |
@@ -43,8 +46,8 @@ Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.6](CHANGELOG.m
 
 ## ✨ Tính năng nổi bật
 
-- **Nhắn tin & Media thời gian thực:** Chat 1-1, Nhóm, Cloud của tôi, trả lời trích dẫn, chuyển tiếp, thả cảm xúc (`❤️` hover nhanh), ghim, thu hồi, bình chọn nhóm (Polls), `@mention` chuẩn UTF-16, dán ảnh `Ctrl+V`, gợi ý sticker tiếng Việt và xem trực tiếp PDF/Word/Excel/PPT/CSV.
-- **Đồng bộ lịch sử Dual Sync:** Tự động thử iOS Sync V2 (Wasmtime `libzproto_wasm`) và chuyển sang Android Sync V1 (RSA-2048 + AES-256 + LZMA2) nếu cần.
+- **Nhắn tin & Media thời gian thực:** Chat 1-1, Nhóm, Cloud của tôi, trả lời trích dẫn, chuyển tiếp, thả cảm xúc (`❤️` hover nhanh), ghim, thu hồi, bình chọn nhóm (Polls), `@mention` chuẩn UTF-16, dán ảnh `Ctrl+V` / `Cmd+V`, gợi ý sticker tiếng Việt và xem trực tiếp PDF/SVG/Word/Excel/PPT/CSV/tệp nén/mã nguồn.
+- **Đồng bộ lịch sử Dual Sync thuần Rust:** Tự động thử iOS Sync V2 thuần Rust ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274), không cần Wasmtime mặc định) và chuyển sang Android Sync V1 (RSA-2048 + AES-256 + LZMA2) nếu cần.
 - **Quản lý dữ liệu 3 tầng & Đa tài khoản:** Lưu trữ SQLite WAL tách biệt theo từng tài khoản (`accounts/<uin>_history.db`), phân tách dung lượng **Media / Bộ nhớ đệm / Hệ thống**, dọn dẹp nhanh và đổi thư mục lưu trữ.
 - **Khóa PIN 4 số & Khay hệ thống:** Đặt PIN khóa nhanh (`Ctrl+L`), tự khóa khi máy rảnh/ngủ, ẩn nội dung thông báo; hỗ trợ System Tray trên Windows & Linux.
 - **Gọi thoại & Video 1-1 thuần Rust:** Báo hiệu cuộc gọi, bắt tay ZRTP, âm thanh `cpal` + `opus` và video H.264 RTP/RTCP không cần `ZaloCall.exe`.
@@ -97,7 +100,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 ![Cảnh báo bảo mật dữ liệu & khóa phiên](docs/assets/security-vi.svg)
 
 > [!CAUTION]
-> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` chứa `zpw_sek`, `zpw_enk` và IMEI cho phép truy cập thẳng tài khoản mà không cần đăng nhập lại. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
+> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
 > - **Dữ liệu hoàn toàn cục bộ:** Mặc định ứng dụng chỉ kết nối trực tiếp máy chủ Zalo chính thức (giống `chat.zalo.me`). Nội dung chat chỉ đi tới bên thứ ba khi chính bạn bật **Trợ lý AI** (endpoint LLM tự chọn) hoặc **Cầu nối Telegram ↔ Zalo**.
 
 ---
@@ -124,9 +127,9 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | **Đỗ Mạnh Cường** | [@cuongdm75](https://github.com/cuongdm75) | Chọn thư mục tải native, tùy chỉnh UI, trả lời trích dẫn, chuyển tiếp tin nhắn & bảo toàn link card |
 | **Trần Đức Thịnh** | [@Fin12n](https://github.com/Fin12n) | Thiết kế lại thẻ tập tin, phát video trực tiếp, cải tiến UI/UX & giải mã Sync V2 protobuf |
 | **hoanglong149** | [@hoanglong149](https://github.com/hoanglong149) | Wasmtime Sync V2, chống thu hồi, tối ưu CPU/RAM, TUI + LLM Agent & cầu nối Telegram ↔ Zalo |
-| **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm** | Cộng đồng GitHub | Tiêu chuẩn kỹ thuật, bộ gõ tiếng Việt Linux IME, đa tài khoản, album đa tệp, SQLite virtualization, Linux/Windows Tray, Twemoji, Polls & chẩn đoán đồng bộ |
+| **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm · Keinamvy · NguyenThoaizippro · thanhtrieunguyen · teexiii · Trinity030-dev · bangpham9706 · khonloi** | Cộng đồng GitHub | Pure-Rust Sync V2 ([`#274`](https://github.com/ctdoteam1110/ctdozlite/pull/274)), macOS `Cmd+V`/`NSImage` ([`#273`](https://github.com/ctdoteam1110/ctdozlite/pull/273)), đồng bộ tắt thông báo & `download_dir` ([`#269`](https://github.com/ctdoteam1110/ctdozlite/pull/269), [`#275`](https://github.com/ctdoteam1110/ctdozlite/pull/275)), zoom xem ảnh 25%/notch ([`#282`](https://github.com/ctdoteam1110/ctdozlite/pull/282)), bộ gõ Linux IME, đa tài khoản, album đa tệp, Tray, Twemoji & Polls |
 
-👉 Danh sách vinh danh đầy đủ **117+ thành viên** đóng góp mã nguồn, kiểm thử và báo lỗi: **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
+👉 Danh sách vinh danh đầy đủ **124+ thành viên** đóng góp mã nguồn, kiểm thử và báo lỗi: **[Bảng vàng Contributors](https://ctdozlite.ctdo.net/contributors.html)**.
 
 ---
 
@@ -135,7 +138,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 `ctdozlite` trân trọng cảm ơn **VNG Corporation** và đội ngũ **Zalo** đã xây dựng nền tảng nhắn tin phục vụ hàng chục triệu người dùng Việt Nam.
 
 - **Không sở hữu thương hiệu & Không phân phối lại mã gốc:** Toàn bộ ứng dụng được viết lại độc lập bằng Rust từ nghiên cứu phân tích tĩnh gói cài đặt công khai nhằm mục đích học tập tương thích giao thức. Chúng tôi không sở hữu thương hiệu/logo `Zalo` (chỉ dùng ở mức mô tả tương thích) và không đóng gói mã máy hay tài nguyên gốc của Zalo trong bản phát hành.
-- **Tài nguyên nghiên cứu & bên thứ ba:** Thư mục `web-bundle/` (phục vụ đối chiếu giao thức) và bộ ảnh thử nghiệm `src/assets/ami_fat_cat/` (tác phẩm của họa sĩ gốc) không thuộc quyền sở hữu của dự án và sẽ được **gỡ bỏ ngay lập tức** khi chủ sở hữu yêu cầu.
+- **Tài nguyên thử nghiệm bên thứ ba:** Bộ ảnh thử nghiệm `src/assets/ami_fat_cat/` (tác phẩm của họa sĩ gốc) không thuộc quyền sở hữu của dự án và sẽ được **gỡ bỏ ngay lập tức** khi chủ sở hữu yêu cầu. Thư mục `web-bundle/` trước đây đã được gỡ bỏ hoàn toàn khỏi kho mã nguồn.
 - **Cam kết phản hồi trong 72 giờ:** Mọi yêu cầu hợp pháp từ VNG Corporation, đại diện Zalo hoặc chủ sở hữu quyền (gỡ bỏ, đổi tên, điều chỉnh nội dung) qua **GitHub Issues** hoặc email maintainer đều được phản hồi và thực thi trong vòng **72 giờ**.
 
 ## 📜 Giấy phép
