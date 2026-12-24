@@ -901,7 +901,7 @@ fn import_tar_records_inner<R: Read + Seek>(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             bail!("Đã dừng nhập bản sao lưu");
         }
-        let zero_blob = |asset: &BackupAsset| rusqlite::blob::ZeroBlob(asset.size as i32);
+        let zero_blob = |asset: &BackupAsset| rusqlite::blob::ZeroBlob(asset.size);
         tx.execute(
             "INSERT INTO backup_media (msg_id, data, extension, preview_data) VALUES (?1, ?2, ?3, ?4)",
             params![msg_id, zero_blob(original), original.extension, preview.map(zero_blob)],
@@ -912,7 +912,7 @@ fn import_tar_records_inner<R: Read + Seek>(
             .chain(preview.map(|asset| ("preview_data", asset)))
         {
             let mut blob = tx.blob_open(
-                rusqlite::DatabaseName::Main,
+                rusqlite::MAIN_DB,
                 "backup_media",
                 column,
                 rowid,
@@ -1179,10 +1179,11 @@ fn desktop_media_role(
         return None;
     }
     let thread = numeric_thread_id(&thread)?;
+    let wire_g = crate::chat::group_wire_id(thread);
     let variants = [
         thread.to_owned(),
-        format!("g{thread}"),
-        format!("G{thread}"),
+        wire_g.clone(),
+        wire_g.to_ascii_uppercase(),
     ];
     if matches!(record.get("msgType").and_then(Value::as_i64), Some(18 | 19)) {
         for variant in &variants {
@@ -1316,7 +1317,7 @@ pub fn copy_backup_media<W: Write>(
         |r| r.get(0),
     )?;
     let mut blob = store.conn.blob_open(
-        rusqlite::DatabaseName::Main,
+        rusqlite::MAIN_DB,
         "backup_media",
         "data",
         rowid,

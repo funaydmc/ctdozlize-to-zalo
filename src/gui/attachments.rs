@@ -304,6 +304,37 @@ pub fn pick_attachments(mode: PickMode) -> Option<Vec<PathBuf>> {
     (!picked.is_empty()).then_some(picked)
 }
 
+/// Sanitize an untrusted attachment display name into a safe bare filename for Save As dialogs.
+fn sanitize_save_basename(raw: &str) -> String {
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(['.', '-', ' ']).trim();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Native OS Save As dialog returning the chosen destination file path (`None` on cancel).
+pub fn pick_save_file_path(default_name: &str) -> Option<PathBuf> {
+    let safe_name = sanitize_save_basename(default_name);
+    pick_native_save_file(&safe_name)
+}
+
 /// Single-file native dialog for settings flows (history import). Blocking.
 pub fn pick_single_file() -> Option<PathBuf> {
     pick_native_files(false, false).into_iter().next()
@@ -361,6 +392,128 @@ pub fn read_clipboard_file_list() -> Vec<PathBuf> {
     }
 }
 
+/// Encode `raw_bytes` into PNG + 32-bit DIB and place the image on the OS clipboard.
+/// Blocking on clipboard IPC / helper processes: call from a background thread.
+pub(super) fn write_image_bytes_to_clipboard(raw_bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (png_bytes, dib_bytes) =
+            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
+                .map_err(|e| e.to_string())?;
+        win::write_clipboard_image(&png_bytes, &dib_bytes)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (png_bytes, _dib_bytes) =
+            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
+                .map_err(|e| e.to_string())?;
+        write_macos_clipboard_png(&png_bytes)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let (png_bytes, _dib_bytes) =
+            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
+                .map_err(|e| e.to_string())?;
+        write_linux_clipboard_png(&png_bytes)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
+    static CLIP_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = CLIP_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "ctdozlite_clip_copy_{}_{now_ms}_{seq}.png",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, png_bytes)
+        .map_err(|e| format!("Không thể tạo tệp tạm để sao chép ảnh: {e}"))?;
+
+    let path_literal = serde_json::to_string(&tmp.to_string_lossy().as_ref())
+        .map_err(|e| format!("Đường dẫn tệp tạm không hợp lệ: {e}"))?;
+    let script = format!(
+        "ObjC.import('AppKit');\
+        var data = $.NSData.dataWithContentsOfFile({path_literal});\
+        if (!data || data.isNil()) {{ throw new Error('Không thể đọc tệp PNG tạm'); }}\
+        var pb = $.NSPasteboard.generalPasteboard;\
+        pb.clearContents();\
+        if (!pb.setDataForType(data, $.NSPasteboardTypePNG)) {{ throw new Error('NSPasteboard từ chối PNG'); }}"
+    );
+    let output = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+
+    let out = output.map_err(|e| format!("Không thể chạy osascript: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("osascript trả về mã {}", out.status)
+        } else {
+            format!("osascript thất bại: {msg}")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn write_png_via_stdin(prog: &str, args: &[&str], png_bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(png_bytes)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("{prog} stdin: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("{prog} wait: {e}"))?;
+    if !status.success() {
+        return Err(format!("{prog} trả về mã {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn write_linux_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if has_wayland {
+        match write_png_via_stdin("wl-copy", &["--type", "image/png"], png_bytes) {
+            Ok(()) => return Ok(()),
+            Err(wayland_err) => {
+                return write_png_via_stdin(
+                    "xclip",
+                    &["-selection", "clipboard", "-t", "image/png", "-i"],
+                    png_bytes,
+                )
+                .map_err(|x11_err| {
+                    format!(
+                        "cần cài đặt `wl-copy` hoặc `xclip` (wl-copy: {wayland_err}; xclip: {x11_err})"
+                    )
+                });
+            }
+        }
+    }
+    write_png_via_stdin(
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/png", "-i"],
+        png_bytes,
+    )
+    .map_err(|x11_err| format!("cần cài đặt `wl-copy` hoặc `xclip` ({x11_err})"))
+}
+
 /// Win32 open-file dialog; `multi` enables multi-select. Empty on cancel.
 #[cfg(target_os = "windows")]
 fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
@@ -370,7 +523,13 @@ fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
 /// Win32 folder browser; `None` on cancel.
 #[cfg(target_os = "windows")]
 fn pick_native_folder() -> Option<PathBuf> {
-    win::browse_for_folder()
+    win::browse_for_folder("Chọn thư mục")
+}
+
+/// Win32 Explorer Save As dialog; `None` on cancel.
+#[cfg(target_os = "windows")]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    win::save_file_dialog(default_name)
 }
 
 /// AppleScript `choose file`, optionally multi-select and image-only. Empty on cancel.
@@ -414,6 +573,19 @@ fn pick_native_folder() -> Option<PathBuf> {
     .unwrap_or_default()
     .into_iter()
     .next()
+}
+
+/// AppleScript `choose file name` Save As sheet; `None` on cancel.
+#[cfg(target_os = "macos")]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    let safe_name = default_name.replace(['"', '\\', '\n', '\r'], "_");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"Lưu tập tin\" default name \"{safe_name}\")"
+    );
+    run_dialog_command("osascript", &["-e", &script])
+        .unwrap_or_default()
+        .into_iter()
+        .next()
 }
 
 /// zenity file dialog, falling back to kdialog when zenity is missing or cannot open.
@@ -473,6 +645,19 @@ fn pick_native_folder() -> Option<PathBuf> {
         .or_else(|| run_dialog_command("kdialog", &["--getexistingdirectory"]))?
         .into_iter()
         .next()
+}
+
+/// zenity Save As dialog, falling back to kdialog; `None` on cancel.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    let fn_arg = format!("--filename={default_name}");
+    run_dialog_command(
+        "zenity",
+        &["--file-selection", "--save", "--confirm-overwrite", &fn_arg],
+    )
+    .or_else(|| run_dialog_command("kdialog", &["--getsavefilename", "--", default_name]))?
+    .into_iter()
+    .next()
 }
 
 /// Run a dialog helper and parse the chosen paths. `None` means the helper is missing or
@@ -572,6 +757,7 @@ pub(super) mod win {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
     #[link(name = "shell32")]
@@ -591,7 +777,17 @@ pub(super) mod win {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
         fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
         fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn RegisterClipboardFormatA(lpsz_format: *const u8) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *const u8;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
     /// NUL-terminated UTF-16 for Win32 wide-string parameters.
@@ -665,8 +861,98 @@ pub(super) mod win {
         super::parse_multiselect_buffer(&file_buf)
     }
 
+    /// Show modern Windows Explorer `GetSaveFileNameW` dialog pre-filled with `default_name`.
+    pub(super) fn save_file_dialog(default_name: &str) -> Option<PathBuf> {
+        let clean_name: String = default_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    || c.is_control()
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let ext = std::path::Path::new(&clean_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.len() <= 10)
+            .unwrap_or("");
+        let filter_raw = if !ext.is_empty() {
+            format!(
+                "{} (*.{ext})\0*.{ext}\0All Files (*.*)\0*.*\0",
+                ext.to_ascii_uppercase()
+            )
+        } else {
+            "All Files (*.*)\0*.*\0".to_string()
+        };
+        let filter_u16 = wide(&filter_raw);
+        let title_u16 = wide("Lưu tập tin");
+        let def_ext_u16 = if !ext.is_empty() {
+            Some(wide(ext))
+        } else {
+            None
+        };
+        let mut file_buf = vec![0u16; 4096];
+        let name_u16: Vec<u16> = clean_name.encode_utf16().collect();
+        let copy_len = name_u16.len().min(file_buf.len().saturating_sub(1));
+        file_buf[..copy_len].copy_from_slice(&name_u16[..copy_len]);
+
+        const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: std::ptr::null_mut(),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter_u16.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_u16.as_ptr(),
+            flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_u16
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            let code = unsafe { CommDlgExtendedError() };
+            if code != 0 {
+                crate::logger::log_error(
+                    "gui::file_dialog",
+                    &format!("GetSaveFileNameW failed: 0x{code:04X}"),
+                );
+            }
+            return None;
+        }
+        let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let chosen = String::from_utf16_lossy(&file_buf[..nul]);
+        if chosen.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(chosen))
+        }
+    }
+
     /// Show `SHBrowseForFolderW` with COM initialised for this thread; `None` on cancel.
-    pub(super) fn browse_for_folder() -> Option<PathBuf> {
+    pub(in crate::gui) fn browse_for_folder(title: &str) -> Option<PathBuf> {
         const COINIT_APARTMENTTHREADED: u32 = 0x2;
         const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
         const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
@@ -677,7 +963,7 @@ pub(super) mod win {
         unsafe {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
             let com_ready = hr >= 0;
-            let title = wide("Chọn thư mục");
+            let title = wide(title);
             let mut display = vec![0u16; MAX_PATH_CHARS];
             let mut bi = BrowseInfoW {
                 hwnd_owner: std::ptr::null_mut(),
@@ -754,6 +1040,81 @@ pub(super) mod win {
             }
             CloseClipboard();
             paths
+        }
+    }
+
+    /// Allocate a `GMEM_MOVEABLE` Win32 global block and copy `data` into it.
+    ///
+    /// # Safety
+    /// Caller owns the returned handle until `SetClipboardData` succeeds or `GlobalFree` runs.
+    unsafe fn alloc_hglobal_bytes(data: &[u8]) -> Result<*mut c_void, String> {
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return Err("Không thể cấp phát bộ nhớ tạm (GlobalAlloc)".to_string());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return Err("Không thể khóa bộ nhớ tạm (GlobalLock)".to_string());
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast_mut(), data.len());
+        GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+
+    /// Place both `CF_DIB` (`8`) and registered `"PNG"` formats onto the Windows clipboard.
+    pub(super) fn write_clipboard_image(
+        png_bytes: &[u8],
+        dib_bytes: &[u8],
+    ) -> Result<(), String> {
+        const CF_DIB: u32 = 8;
+        if png_bytes.is_empty() || dib_bytes.is_empty() {
+            return Err("Dữ liệu ảnh bộ nhớ tạm trống".to_string());
+        }
+        // SAFETY: Clipboard is opened and always closed on this thread; `GlobalFree` runs only if
+        // `SetClipboardData` fails, because Windows owns the handle once `SetClipboardData` succeeds.
+        unsafe {
+            let cf_png = RegisterClipboardFormatA(c"PNG".as_ptr().cast::<u8>());
+            if cf_png == 0 {
+                return Err("Không thể đăng ký định dạng clipboard PNG".to_string());
+            }
+            if !try_open_clipboard() {
+                return Err("Không thể mở bộ nhớ tạm của Windows".to_string());
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return Err("Không thể làm trống bộ nhớ tạm".to_string());
+            }
+
+            let h_dib = match alloc_hglobal_bytes(dib_bytes) {
+                Ok(h) => h,
+                Err(e) => {
+                    CloseClipboard();
+                    return Err(e);
+                }
+            };
+            if SetClipboardData(CF_DIB, h_dib).is_null() {
+                GlobalFree(h_dib);
+                CloseClipboard();
+                return Err("Không thể ghi dữ liệu DIB vào bộ nhớ tạm".to_string());
+            }
+
+            let h_png = match alloc_hglobal_bytes(png_bytes) {
+                Ok(h) => h,
+                Err(e) => {
+                    CloseClipboard();
+                    return Err(e);
+                }
+            };
+            if SetClipboardData(cf_png, h_png).is_null() {
+                GlobalFree(h_png);
+                CloseClipboard();
+                return Err("Không thể ghi dữ liệu PNG vào bộ nhớ tạm".to_string());
+            }
+
+            CloseClipboard();
+            Ok(())
         }
     }
 }

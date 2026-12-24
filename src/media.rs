@@ -7,7 +7,7 @@
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder, Encoder};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,14 +16,19 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const SAMPLE_RATE: u32 = 16000;
-const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
+pub const SAMPLE_RATE: u32 = 16000;
+pub const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
+pub const PLAYBACK_MAX_SAMPLES: usize = FRAME_SAMPLES * 8;
+pub const PLAYBACK_TARGET_SAMPLES: usize = FRAME_SAMPLES * 3;
+pub const CAPTURE_MAX_SAMPLES: usize = FRAME_SAMPLES * 6;
+pub const CAPTURE_TARGET_SAMPLES: usize = FRAME_SAMPLES * 2;
 
 static SELECTED_MIC_DEVICE: Mutex<String> = Mutex::new(String::new());
 static SELECTED_CAMERA_DEVICE: Mutex<String> = Mutex::new(String::new());
 static CACHED_DEVICES: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
+static CACHED_CAMERA_DEVICES: Mutex<Option<Vec<ctdozlite_native_video_capture::CameraDevice>>> = Mutex::new(None);
+static CAMERA_DISCOVERY_COMPLETE: AtomicBool = AtomicBool::new(false);
 static DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
-static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
 static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
@@ -410,8 +415,31 @@ fn probe_media_devices_sync() -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    let cams = enumerate_ffmpeg_cameras();
+    let cameras = match ctdozlite_native_video_capture::list_devices() {
+        Ok(cameras) => {
+            if let Ok(mut cached) = CACHED_CAMERA_DEVICES.lock() {
+                *cached = Some(cameras.clone());
+            }
+            cameras
+        }
+        Err(error) => {
+            crate::logger::log_error("media::camera_discovery", &error.to_string());
+            CACHED_CAMERA_DEVICES.lock().ok().and_then(|devices| devices.clone()).unwrap_or_default()
+        }
+    };
+    let cams = cameras.iter().map(|device| format!("{} [{}]", device.label, device.id)).collect();
+    CAMERA_DISCOVERY_COMPLETE.store(true, Ordering::Release);
     (mics, cams)
+}
+
+/// Snapshot native camera IDs and labels for opening a capture session.
+pub(crate) fn cached_camera_devices() -> Vec<ctdozlite_native_video_capture::CameraDevice> {
+    CACHED_CAMERA_DEVICES.lock().ok().and_then(|devices| devices.clone()).unwrap_or_default()
+}
+
+/// Whether the initial native camera discovery has completed.
+pub(crate) fn camera_discovery_complete() -> bool {
+    CAMERA_DISCOVERY_COMPLETE.load(Ordering::Acquire)
 }
 /// Return cached `(mic_devices, camera_devices)` or enumerate once (with `refresh=true` to rescan).
 pub fn list_media_devices(refresh: bool) -> (Vec<String>, Vec<String>) {
@@ -468,119 +496,10 @@ pub fn list_media_devices_nonblocking(refresh: bool) -> (Vec<String>, Vec<String
     (mics, cams, DEVICES_SCANNING.load(Ordering::Acquire))
 }
 
-fn enumerate_ffmpeg_cameras() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-list_devices",
-            "true",
-            "-f",
-            "dshow",
-            "-i",
-            "dummy",
-        ]);
-        if let Ok(out) = cmd.output() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut cams = Vec::new();
-            for line in stderr.lines() {
-                if line.contains("Alternative name") {
-                    continue;
-                }
-                if line.contains("(video)") && line.contains('"') {
-                    let parts: Vec<&str> = line.split('"').collect();
-                    if parts.len() >= 2 {
-                        let name = parts[1].trim().to_string();
-                        if !name.is_empty()
-                            && !is_ignored_virtual_or_ir_device(&name)
-                            && !cams.contains(&name)
-                        {
-                            cams.push(name);
-                        }
-                    }
-                }
-            }
-            if cams.is_empty() {
-                for line in stderr.lines() {
-                    if line.contains("Alternative name") {
-                        continue;
-                    }
-                    if line.contains("(none)") && line.contains('"') {
-                        let parts: Vec<&str> = line.split('"').collect();
-                        if parts.len() >= 2 {
-                            let name = parts[1].trim().to_string();
-                            if !name.is_empty()
-                                && !is_ignored_virtual_or_ir_device(&name)
-                                && !cams.contains(&name)
-                            {
-                                cams.push(name);
-                            }
-                        }
-                    }
-                }
-            }
-            return cams;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-f",
-            "avfoundation",
-            "-list_devices",
-            "true",
-            "-i",
-            "",
-        ]);
-        if let Ok(out) = cmd.output() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut cams = Vec::new();
-            let mut in_video_section = false;
-            for line in stderr.lines() {
-                if line.contains("AVFoundation video devices:") {
-                    in_video_section = true;
-                    continue;
-                }
-                if line.contains("AVFoundation audio devices:") {
-                    break;
-                }
-                if in_video_section {
-                    if let Some((_, right)) = line.rsplit_once(']') {
-                        let name = right.trim().to_string();
-                        if !name.is_empty() && !cams.contains(&name) {
-                            cams.push(name);
-                        }
-                    }
-                }
-            }
-            if !cams.is_empty() {
-                return cams;
-            }
-        }
-        return vec!["0".to_string()];
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cams = Vec::new();
-        for idx in 0..8 {
-            let dev = format!("/dev/video{idx}");
-            if std::path::Path::new(&dev).exists() {
-                cams.push(dev);
-            }
-        }
-        return cams;
-    }
-    #[allow(unreachable_code)]
-    Vec::new()
-}
-
 pub struct MediaHandle {
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
-    cam_enabled: Arc<AtomicBool>,
+    video_session: Arc<crate::native_video_session::VideoSession>,
     threads: Vec<JoinHandle<()>>,
 }
 impl MediaHandle {
@@ -616,15 +535,43 @@ impl MediaHandle {
         gui_tx: Option<crate::gui::GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
     ) -> Result<Self> {
+        Self::start_with_sockets_camera(rtp_addr, rtcp_addr, from_uid_u32, partner_uid_u32, is_caller, relay_token, udp_rtp_sock, udp_rtcp_sock, local_port, is_video, is_video, gui_tx, egui_ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_sockets_camera(
+        rtp_addr: String,
+        rtcp_addr: String,
+        from_uid_u32: u32,
+        partner_uid_u32: u32,
+        is_caller: bool,
+        relay_token: u32,
+        udp_rtp_sock: Option<Arc<tokio::net::UdpSocket>>,
+        udp_rtcp_sock: Option<Arc<tokio::net::UdpSocket>>,
+        local_port: u16,
+        is_video: bool,
+        initial_camera_enabled: bool,
+        gui_tx: Option<crate::gui::GuiTx>,
+        egui_ctx: Option<eframe::egui::Context>,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(false));
-        let cam_enabled = Arc::new(AtomicBool::new(is_video));
         let mut threads = Vec::new();
         let slot_idx = if udp_rtp_sock.is_some() {
             local_port
         } else {
             0
         };
+        let video_sink = gui_tx.clone().map(|tx| {
+            Arc::new(crate::gui::GuiVideoSink::new(tx))
+                as Arc<dyn crate::native_video_session::VideoCallSink>
+        });
+        let video_session = crate::native_video_session::VideoSession::acquire(
+            video_sink,
+            slot_idx == 0,
+            initial_camera_enabled,
+        );
+        let cam_enabled = video_session.camera_enabled();
         let fallback_sock = if udp_rtp_sock.is_none() {
             let s = UdpSocket::bind(format!("0.0.0.0:{local_port}"))?;
             let _ = s.set_read_timeout(Some(Duration::from_millis(10)));
@@ -636,6 +583,7 @@ impl MediaHandle {
         let stop_t = stop.clone();
         let mute_t = mic_muted.clone();
         let cam_t = cam_enabled.clone();
+        let video_t = video_session.clone();
         let t = thread::spawn(move || {
             run_media_loop(
                 stop_t,
@@ -654,6 +602,7 @@ impl MediaHandle {
                 is_video,
                 gui_tx,
                 egui_ctx,
+                video_t,
             );
         });
         threads.push(t);
@@ -661,7 +610,7 @@ impl MediaHandle {
         Ok(Self {
             stop,
             mic_muted,
-            cam_enabled,
+            video_session,
             threads,
         })
     }
@@ -671,7 +620,11 @@ impl MediaHandle {
     }
 
     pub fn set_cam_enabled(&self, enabled: bool) {
-        self.cam_enabled.store(enabled, Ordering::Relaxed);
+        self.video_session.set_camera_enabled(enabled);
+    }
+
+    pub(crate) fn camera_enabled(&self) -> bool {
+        self.video_session.camera_enabled().load(Ordering::Acquire)
     }
 }
 
@@ -716,6 +669,251 @@ pub fn unwrap_zalo_relay_rtp(pkt: &[u8]) -> Option<&[u8]> {
     } else {
         None
     }
+}
+
+/// Bounded PCM ring buffer that trims excess backlog down to `target_samples` with a short crossfade.
+pub struct BoundedAudioBuffer {
+    samples: VecDeque<f32>,
+    max_samples: usize,
+    target_samples: usize,
+    dropped_samples: u64,
+}
+
+impl BoundedAudioBuffer {
+    /// Construct a bounded PCM buffer calibrated to `FRAME_SAMPLES`.
+    pub fn new(max_samples: usize, target_samples: usize) -> Self {
+        let max_s = max_samples.max(FRAME_SAMPLES);
+        let target_s = target_samples.min(max_s);
+        Self {
+            samples: VecDeque::with_capacity(max_s),
+            max_samples: max_s,
+            target_samples: target_s,
+            dropped_samples: 0,
+        }
+    }
+
+    /// Push PCM samples and drop the oldest backlog if capacity exceeds `max_samples`.
+    pub fn push_samples(&mut self, pcm: &[f32]) -> usize {
+        self.samples.extend(pcm.iter().copied());
+        if self.samples.len() > self.max_samples {
+            let drop_n = self.samples.len().saturating_sub(self.target_samples);
+            let remaining = self.samples.len().saturating_sub(drop_n);
+            let fade_len = drop_n.min(16).min(remaining);
+            let mut tail_buf = [0.0_f32; 16];
+            for (k, slot) in tail_buf.iter_mut().take(fade_len).enumerate() {
+                *slot = self.samples[drop_n - fade_len + k];
+            }
+            self.samples.drain(..drop_n);
+            for (k, &tail) in tail_buf.iter().take(fade_len).enumerate() {
+                let alpha = (k + 1) as f32 / (fade_len + 1) as f32;
+                let kept = self.samples[k];
+                self.samples[k] = tail * (1.0 - alpha) + kept * alpha;
+            }
+            self.dropped_samples = self.dropped_samples.saturating_add(drop_n as u64);
+            drop_n
+        } else {
+            0
+        }
+    }
+
+    /// Pop one complete frame of length `frame_len` if available.
+    pub fn pop_frame(&mut self, frame_len: usize) -> Option<Vec<f32>> {
+        if self.samples.len() >= frame_len {
+            Some(self.samples.drain(..frame_len).collect())
+        } else {
+            None
+        }
+    }
+
+    /// Pop the next single PCM sample.
+    pub fn pop_front(&mut self) -> Option<f32> {
+        self.samples.pop_front()
+    }
+
+    /// Peek at the next PCM sample without removing it.
+    pub fn front(&self) -> Option<f32> {
+        self.samples.front().copied()
+    }
+
+    /// Return the number of buffered samples.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Return true when the buffer contains no samples.
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Discard all currently queued samples.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Total number of overflow samples dropped over the buffer's lifetime.
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples
+    }
+
+    /// Current queued audio duration in milliseconds at `SAMPLE_RATE`.
+    pub fn buffered_ms(&self) -> u32 {
+        ((self.samples.len() as u64 * 1000) / SAMPLE_RATE as u64) as u32
+    }
+
+    /// Cumulative overflow dropped audio duration in milliseconds at `SAMPLE_RATE`.
+    pub fn dropped_ms(&self) -> u64 {
+        (self.dropped_samples * 1000) / SAMPLE_RATE as u64
+    }
+}
+
+/// Continuous linear resampler and multi-channel downmixer for microphone capture.
+pub struct CaptureResampler {
+    in_rate: u32,
+    out_rate: u32,
+    in_channels: usize,
+    frac_pos: f64,
+    prev_sample: f32,
+    has_prev: bool,
+}
+
+impl CaptureResampler {
+    /// Construct a capture resampler converting `in_rate`/`in_channels` to mono `out_rate`.
+    pub fn new(in_rate: u32, out_rate: u32, in_channels: usize) -> Self {
+        Self {
+            in_rate: in_rate.max(1),
+            out_rate: out_rate.max(1),
+            in_channels: in_channels.max(1),
+            frac_pos: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+        }
+    }
+
+    /// Downmix interleaved input frames and append resampled mono frames to `out`.
+    pub fn process(&mut self, interleaved: &[f32], out: &mut Vec<f32>) {
+        let total_frames = interleaved.len() / self.in_channels;
+        if total_frames == 0 {
+            return;
+        }
+        let mono = |idx: usize| -> f32 {
+            let base = idx * self.in_channels;
+            let mut sum = 0.0_f32;
+            for ch in 0..self.in_channels {
+                sum += interleaved[base + ch];
+            }
+            sum / self.in_channels as f32
+        };
+        if !self.has_prev {
+            self.prev_sample = mono(0);
+            self.has_prev = true;
+            self.frac_pos = 0.0;
+        }
+        let step = self.in_rate as f64 / self.out_rate as f64;
+        let total_f = total_frames as f64;
+        let mut pos = self.frac_pos;
+        while pos < total_f {
+            let i0 = pos.floor() as usize;
+            let t = (pos - i0 as f64) as f32;
+            let s0 = if i0 == 0 { self.prev_sample } else { mono(i0 - 1) };
+            let s1 = mono(i0);
+            out.push(s0 + (s1 - s0) * t);
+            pos += step;
+        }
+        self.prev_sample = mono(total_frames - 1);
+        self.frac_pos = pos - total_f;
+    }
+}
+
+/// Continuous linear resampler and channel expander for speaker playback.
+pub struct PlaybackResampler {
+    in_rate: u32,
+    out_rate: u32,
+    out_channels: usize,
+    frac_pos: f64,
+    cur_sample: f32,
+}
+
+impl PlaybackResampler {
+    /// Construct a playback resampler converting mono `in_rate` to `out_rate`/`out_channels`.
+    pub fn new(in_rate: u32, out_rate: u32, out_channels: usize) -> Self {
+        Self {
+            in_rate: in_rate.max(1),
+            out_rate: out_rate.max(1),
+            out_channels: out_channels.max(1),
+            frac_pos: 1.0,
+            cur_sample: 0.0,
+        }
+    }
+
+    /// Fill `out_interleaved` with linearly resampled audio from `queue` (zeroing on underrun).
+    pub fn fill_output(&mut self, queue: &mut BoundedAudioBuffer, out_interleaved: &mut [f32]) {
+        let out_frames = out_interleaved.len() / self.out_channels;
+        let step = self.in_rate as f64 / self.out_rate as f64;
+        for i in 0..out_frames {
+            let mut underrun = false;
+            while self.frac_pos >= 1.0 {
+                if let Some(s) = queue.pop_front() {
+                    self.cur_sample = s;
+                    self.frac_pos -= 1.0;
+                } else {
+                    self.cur_sample = 0.0;
+                    self.frac_pos = 1.0;
+                    underrun = true;
+                    break;
+                }
+            }
+            let sample = if underrun {
+                0.0
+            } else {
+                let next = queue.front().unwrap_or(self.cur_sample);
+                let v = self.cur_sample + (next - self.cur_sample) * (self.frac_pos as f32);
+                self.frac_pos += step;
+                v
+            };
+            let base = i * self.out_channels;
+            for ch in 0..self.out_channels {
+                out_interleaved[base + ch] = sample;
+            }
+        }
+        let written = out_frames * self.out_channels;
+        if written < out_interleaved.len() {
+            out_interleaved[written..].fill(0.0);
+        }
+    }
+}
+
+/// Return true if a raw relay datagram carries pre-start media RTP (audio or video) rather than RTCP/ZRTP control.
+pub fn is_stale_media_datagram(raw_pkt: &[u8]) -> bool {
+    let Some(inner) = unwrap_zalo_relay_rtp(raw_pkt) else {
+        return false;
+    };
+    !matches!(inner.get(1), Some(b) if (200..=207).contains(b))
+}
+
+fn drain_stale_udp_packets(sock: Option<&tokio::net::UdpSocket>) -> (usize, Vec<(String, Vec<u8>)>) {
+    let Some(s) = sock else {
+        return (0, Vec::new());
+    };
+    let mut buf = [0u8; 4000];
+    let mut dropped = 0usize;
+    let mut preserved: VecDeque<(String, Vec<u8>)> = VecDeque::with_capacity(32);
+    for _ in 0..4096 {
+        match s.try_recv_from(&mut buf) {
+            Ok((n, peer)) => {
+                let pkt = &buf[..n];
+                if is_stale_media_datagram(pkt) {
+                    dropped += 1;
+                } else {
+                    if preserved.len() >= 32 {
+                        preserved.pop_front();
+                    }
+                    preserved.push_back((peer.to_string(), pkt.to_vec()));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (dropped, preserved.into_iter().collect())
 }
 
 /// Inbox for datagrams received on the RTCP socket. The ZRTP keepalive task in `call.rs` is the
@@ -810,79 +1008,74 @@ const VIDEO_PT_FRAG: u8 = 98;
 const ZALO_FRAG_INDICATOR: u8 = 0x1C;
 /// Max RTP payload per packet (2-byte fragment header included). Peer packets reached 1212; 1200 is the
 /// threshold that reproduces its split sizes. Whether the relay/peer accepts it from us is unverified.
-const RTP_MAX_PAYLOAD: usize = 1200;
-const ZALO_FRAG_BUF_MAX: usize = 1 << 20;
-const VIDEO_IDR_INTERVAL_FRAMES: u32 = 15;
+const RTP_MAX_PAYLOAD: usize = 1140;
+const VIDEO_IDR_INTERVAL_FRAMES: u32 = 24;
+/// Target outbound video frame interval (~24 fps) in milliseconds.
+pub const VIDEO_TX_INTERVAL_MS: u64 = 41;
+/// Receiver-estimated max video bitrate advertised via RTCP REMB.
+pub const VIDEO_REMB_BITRATE_BPS: u32 = 2_500_000;
 
-/// Valid libx264-encoded H.264 Constrained Baseline (320x240, 15 fps) SPS/PPS/IDR/P-slice NAL units
-const H264_SPS: &[u8] = &[
-    0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x05, 0x07, 0xEC, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00,
-    0x00, 0x07, 0x83, 0xC5, 0x8B, 0xA8,
-];
-const H264_PPS: &[u8] = &[0x68, 0xCE, 0x0F, 0x2C, 0x80];
-const H264_IDR: &[u8] = &[
-    0x65, 0x88, 0x84, 0x5C, 0x46, 0x28, 0x00, 0x08, 0x6C, 0xC7, 0x00, 0x02, 0x51, 0xC0, 0x19, 0x39,
-    0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39,
-    0x39, 0x3A, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBC,
-];
-const H264_IDR_ALT: &[u8] = &[
-    0x65, 0x88, 0x82, 0x1F, 0x11, 0x8A, 0x00, 0x02, 0x22, 0xF1, 0xC0, 0x00, 0xB4, 0x70, 0x01, 0x93,
-    0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93,
-    0x93, 0x93, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
-    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
-    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
-    0xEB, 0xAE, 0xBA, 0xEB, 0xC0,
-];
-const H264_PSLICES: [&[u8]; 14] = [
-    &[0x41, 0x9A, 0x21, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x41, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x61, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0x81, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xA1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xC1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9A, 0xE1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x01, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x21, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x41, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x61, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0x81, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0xA1, 0x70, 0x09, 0x6C],
-    &[0x41, 0x9B, 0xC1, 0x70, 0x09, 0x6C],
-];
-
-/// Build a 12-byte-header RTP v2 packet.
-fn build_rtp_packet(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(12 + payload.len());
-    p.push(0x80);
+/// Build a 12-byte-header RTP v2 packet with RFC 5285 1-byte header extension ID 5 (TWCC).
+pub fn build_rtp_packet_with_twcc(
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    twcc_seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(20 + payload.len());
+    p.push(0x90);
     p.push(if marker { 0x80 | pt } else { pt });
     p.extend_from_slice(&seq.to_be_bytes());
     p.extend_from_slice(&ts.to_be_bytes());
     p.extend_from_slice(&ssrc.to_be_bytes());
+    let twcc_be = twcc_seq.to_be_bytes();
+    p.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01, 0x51, twcc_be[0], twcc_be[1], 0x00]);
     p.extend_from_slice(payload);
     p
+}
+
+/// Extract the 16-bit TWCC transport-wide sequence number from RFC 5285 extension ID 5.
+pub fn extract_rtp_twcc_seq(rtp: &[u8]) -> Option<u16> {
+    if rtp.len() < 12 || (rtp[0] & 0xC0) != 0x80 || (rtp[0] & 0x10) == 0 {
+        return None;
+    }
+    let cc = (rtp[0] & 0x0F) as usize;
+    let off = 12 + cc * 4;
+    if rtp.len() < off + 4 || rtp[off] != 0xBE || rtp[off + 1] != 0xDE {
+        return None;
+    }
+    let ext_len = u16::from_be_bytes([rtp[off + 2], rtp[off + 3]]) as usize * 4;
+    let ext_start = off + 4;
+    let ext_end = ext_start.saturating_add(ext_len);
+    if ext_end > rtp.len() {
+        return None;
+    }
+    let mut idx = ext_start;
+    while idx < ext_end {
+        let hdr = rtp[idx];
+        if hdr == 0x00 {
+            idx += 1;
+            continue;
+        }
+        let id = hdr >> 4;
+        if id == 15 {
+            break;
+        }
+        let len = ((hdr & 0x0F) as usize) + 1;
+        let data_start = idx + 1;
+        let data_end = data_start + len;
+        if data_end > ext_end {
+            break;
+        }
+        if id == 5 && len == 2 {
+            return Some(u16::from_be_bytes([rtp[data_start], rtp[data_start + 1]]));
+        }
+        idx = data_end;
+    }
+    None
 }
 
 /// Build an RTP v2 audio packet with RFC 5285 one-byte header extensions (`0xBEDE`, 3 words = 12 bytes)
@@ -954,24 +1147,6 @@ fn build_group_video_rtp_packet(
     p
 }
 
-/// Concatenate NAL units (no start code) into one Annex-B access unit.
-fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
-    let mut v = Vec::new();
-    for n in nals {
-        v.extend_from_slice(&[0, 0, 0, 1]);
-        v.extend_from_slice(n);
-    }
-    v
-}
-
-fn is_annexb(p: &[u8]) -> bool {
-    p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1])
-}
-
-fn is_zalo_frag(p: &[u8]) -> bool {
-    p.len() >= 2 && (p[0] & 0x1F) == 28 && (p[1] & 0x1F) == 0
-}
-
 /// True if the Annex-B access unit contains a NAL unit whose type is in `types`.
 fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     let mut i = 0usize;
@@ -993,9 +1168,70 @@ fn au_has_idr(au: &[u8]) -> bool {
     au_has_nal_type(au, &[5])
 }
 
-/// True if the access unit can start decoding: it carries an IDR slice (5) or an SPS (7).
-fn au_is_sync_point(au: &[u8]) -> bool {
-    au_has_nal_type(au, &[5, 7])
+/// Bounded FIFO queue for outbound H.264 Annex-B access units that never drops P-frames
+/// mid-GOP and fast-forwards only when a newer IDR keyframe is queued.
+pub struct OutboundVideoQueue {
+    queue: std::collections::VecDeque<Vec<u8>>,
+    max_len: usize,
+}
+
+impl OutboundVideoQueue {
+    /// Construct a bounded queue with at least 2 slots.
+    pub fn new(max_len: usize) -> Self {
+        let cap = max_len.max(2);
+        Self {
+            queue: std::collections::VecDeque::with_capacity(cap),
+            max_len: cap,
+        }
+    }
+
+    /// Enqueue one Annex-B access unit, replacing any stale backlog when a fresh IDR arrives.
+    pub fn push(&mut self, au: Vec<u8>) {
+        if au.is_empty() {
+            return;
+        }
+        if au_has_idr(&au) && !self.queue.is_empty() {
+            self.queue.clear();
+        }
+        while self.queue.len() >= self.max_len {
+            if let Some(idx) = self
+                .queue
+                .iter()
+                .rposition(|item| au_has_idr(item))
+                .filter(|&idx| idx > 0)
+            {
+                self.queue.drain(..idx);
+            } else {
+                let _ = self.queue.pop_front();
+            }
+        }
+        self.queue.push_back(au);
+    }
+
+    /// Pop the next access unit in FIFO order, fast-forwarding directly to a newer queued IDR if present.
+    pub fn pop_next(&mut self) -> Option<Vec<u8>> {
+        if let Some(idx) = self.queue.iter().rposition(|au| au_has_idr(au)) {
+            if idx > 0 {
+                self.queue.drain(..idx);
+            }
+        }
+        self.queue.pop_front()
+    }
+
+    /// Drop all queued access units.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    /// Number of queued access units waiting for transmission.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Return `true` when no access units are queued.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
 }
 
 /// Split one Annex-B access unit into Zalo video payloads: `(pt, payload)` per RTP packet.
@@ -1016,7 +1252,7 @@ fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
     }
     let parts = au.len().div_ceil(max_payload - 2);
     let chunk = au.len().div_ceil(parts);
-    let n = au.len().div_ceil(chunk); // actual number of fragments produced by `chunks(chunk)`
+    let n = au.len().div_ceil(chunk);
     au.chunks(chunk)
         .enumerate()
         .map(|(i, c)| {
@@ -1036,50 +1272,37 @@ fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
         .collect()
 }
 
-/// Feed one video RTP payload to the decoder channel. Dispatch is by content (unambiguous: RFC 6184
-/// never starts with byte `0x00` and never uses FU type 0): Annex-B access unit, Zalo fragment, else RFC 6184.
-fn depacketize_h264(
+/// Assemble an incoming video RTP payload into a bounded `DecodeQueue`, returning `true` when
+/// loss, overflow, or reassembly error invalidates decoder state and warrants a PLI request.
+pub fn push_video_rtp_to_ingress(
+    ingress: &mut ctdozlite_native_video_ingress::ingress::VideoIngress,
+    queue: &ctdozlite_native_video_ingress::decode_queue::DecodeQueue,
+    seq: u16,
+    ts: u32,
+    marker: bool,
     payload: &[u8],
-    frag_buf: &mut Vec<u8>,
-    h264_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
-) {
-    if payload.is_empty() {
-        return;
-    }
-    if is_annexb(payload) {
-        frag_buf.clear();
-        let _ = h264_tx.try_send(payload.to_vec());
-        return;
-    }
-    if is_zalo_frag(payload) {
-        let flags = payload[1];
-        let body = &payload[2..];
-        if flags & 0x80 != 0 {
-            frag_buf.clear();
-            frag_buf.extend_from_slice(body);
-        } else if !frag_buf.is_empty() {
-            frag_buf.extend_from_slice(body);
-        } else {
-            return; // first fragment lost: drop the rest of this access unit
-        }
-        if frag_buf.len() > ZALO_FRAG_BUF_MAX {
-            frag_buf.clear();
-            return;
-        }
-        if flags & 0x40 != 0 {
-            let done = std::mem::take(frag_buf);
-            if !done.is_empty() {
-                let _ = h264_tx.try_send(done);
+) -> bool {
+    match ingress.push(seq, ts, marker, payload) {
+        Ok(Some(au)) => !queue.push(au),
+        Ok(None) => false,
+        Err(_) => {
+            queue.reset();
+            ingress.reset();
+            if let Ok(Some(recovery_au)) = ingress.push(seq, ts, marker, payload) {
+                let _ = queue.push(recovery_au);
             }
+            true
         }
-        return;
     }
-    depacketize_rfc6184_h264(payload, frag_buf, h264_tx);
 }
 
-/// RFC 6184 packetization of one NAL unit (header byte included, no start code).
-/// No longer used on the wire (the peer sends/expects the Zalo format above); kept to test the RFC 6184 receive path.
-/// Returns one single-NAL payload when it fits in `max_payload`, otherwise FU-A fragments.
+struct ExtraVideoStream {
+    ssrc: u32,
+    tex_key: String,
+    ingress: ctdozlite_native_video_ingress::ingress::VideoIngress,
+    queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
+    last_rx: Option<std::time::Instant>,
+}
 
 /// Middle 32 bits of the NTP timestamp of the first Sender Report in a (compound) RTCP packet (the `LSR`
 /// value a receiver echoes back in its report block), or `None` if there is no SR.
@@ -1099,9 +1322,8 @@ fn sr_middle_ntp(rtcp: &[u8]) -> Option<u32> {
     None
 }
 
-/// Reception statistics of one incoming RTP stream (RFC 3550 A.1, jitter not computed).
-#[derive(Default)]
-struct RxStats {
+/// Reception statistics of one incoming RTP stream (RFC 3550 A.1 + interarrival jitter).
+pub struct RxStats {
     started: bool,
     base_seq: u16,
     max_seq: u16,
@@ -1109,11 +1331,50 @@ struct RxStats {
     received: u32,
     expected_prior: u32,
     received_prior: u32,
+    clock_rate: u32,
+    last_transit: Option<i64>,
+    jitter: f64,
+}
+
+impl Default for RxStats {
+    fn default() -> Self {
+        Self::new(SAMPLE_RATE)
+    }
 }
 
 impl RxStats {
-    /// Count one received packet; returns true if it skipped ahead (at least one packet missing before it).
-    fn update(&mut self, seq: u16) -> bool {
+    /// Construct reception statistics tracker for the given RTP clock rate in Hz.
+    pub fn new(clock_rate: u32) -> Self {
+        Self {
+            started: false,
+            base_seq: 0,
+            max_seq: 0,
+            cycles: 0,
+            received: 0,
+            expected_prior: 0,
+            received_prior: 0,
+            clock_rate: if clock_rate == 0 {
+                SAMPLE_RATE
+            } else {
+                clock_rate
+            },
+            last_transit: None,
+            jitter: 0.0,
+        }
+    }
+
+    /// Return true after at least one RTP packet has been recorded.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// Count one received packet without arrival timing (legacy wrapper).
+    pub fn update(&mut self, seq: u16) -> bool {
+        self.update_at(seq, 0, 0)
+    }
+
+    /// Count one received packet and update RFC 3550 interarrival jitter from arrival_ms and RTP timestamp.
+    pub fn update_at(&mut self, seq: u16, rtp_ts: u32, arrival_ms: u64) -> bool {
         let mut gap = false;
         if !self.started {
             self.started = true;
@@ -1130,11 +1391,18 @@ impl RxStats {
             }
         }
         self.received = self.received.wrapping_add(1);
+        let arrival_units = ((arrival_ms.saturating_mul(self.clock_rate as u64)) / 1000) as u32;
+        let transit = arrival_units.wrapping_sub(rtp_ts) as i32 as i64;
+        if let Some(prev) = self.last_transit {
+            let d = (transit - prev).abs() as f64;
+            self.jitter += (d - self.jitter) / 16.0;
+        }
+        self.last_transit = Some(transit);
         gap
     }
 
-    /// 24-byte RTCP report block about `ssrc` (None until the first packet arrived). Advances the interval.
-    fn block(&mut self, ssrc: u32, lsr: u32, dlsr: u32) -> Option<[u8; 24]> {
+    /// Build a 24-byte RTCP report block for `ssrc` (None until the first packet arrived).
+    pub fn block(&mut self, ssrc: u32, lsr: u32, dlsr: u32) -> Option<[u8; 24]> {
         if !self.started {
             return None;
         }
@@ -1156,7 +1424,8 @@ impl RxStats {
         b[4] = fraction;
         b[5..8].copy_from_slice(&lost_total.to_be_bytes()[1..]);
         b[8..12].copy_from_slice(&ext_max.to_be_bytes());
-        // b[12..16] interarrival jitter: not computed (0)
+        let jit_u32 = self.jitter.round().max(0.0) as u32;
+        b[12..16].copy_from_slice(&jit_u32.to_be_bytes());
         b[16..20].copy_from_slice(&lsr.to_be_bytes());
         b[20..24].copy_from_slice(&dlsr.to_be_bytes());
         Some(b)
@@ -1237,6 +1506,251 @@ fn build_remb(sender_ssrc: u32, media_ssrc: u32, bitrate_bps: u32) -> Vec<u8> {
     p
 }
 
+/// Build an RFC 3550 compound audio RTCP Sender Report (`PT=200`) + empty SDES (`PT=202`).
+pub fn build_audio_rtcp_sr_sdes(
+    ssrc: u32,
+    ntp: (u32, u32),
+    rtp_ts: u32,
+    packets: u32,
+    octets: u32,
+    block: Option<[u8; 24]>,
+) -> Vec<u8> {
+    let mut pkt = build_sender_report(ssrc, ntp, rtp_ts, packets, octets, block);
+    pkt.extend_from_slice(&build_sdes_empty(ssrc));
+    pkt
+}
+
+/// Parse RFC 4585 generic NACK (`PT=205, FMT=1`) sequence numbers from a compound RTCP datagram.
+pub fn parse_rtcp_nack_seqs(rtcp: &[u8], expected_media_ssrc: u32) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= rtcp.len() {
+        if (rtcp[i] & 0xC0) != 0x80 {
+            break;
+        }
+        let fmt = rtcp[i] & 0x1F;
+        let pt = rtcp[i + 1];
+        let words = u16::from_be_bytes([rtcp[i + 2], rtcp[i + 3]]) as usize;
+        let end = (i + (words + 1) * 4).min(rtcp.len());
+        if pt == 205 && fmt == 1 && end >= i + 12 {
+            let media_ssrc =
+                u32::from_be_bytes([rtcp[i + 8], rtcp[i + 9], rtcp[i + 10], rtcp[i + 11]]);
+            if expected_media_ssrc == 0 || media_ssrc == expected_media_ssrc {
+                let mut off = i + 12;
+                while off + 4 <= end {
+                    let pid = u16::from_be_bytes([rtcp[off], rtcp[off + 1]]);
+                    let blp = u16::from_be_bytes([rtcp[off + 2], rtcp[off + 3]]);
+                    if !out.contains(&pid) && out.len() < 64 {
+                        out.push(pid);
+                    }
+                    for bit in 0u16..16 {
+                        if (blp & (1u16 << bit)) != 0 {
+                            let s = pid.wrapping_add(1 + bit);
+                            if !out.contains(&s) && out.len() < 64 {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    off += 4;
+                }
+            }
+        }
+        i = (i + (words + 1) * 4).max(i + 4);
+    }
+    out
+}
+
+/// Capacity of the outgoing audio wire-packet ring cache used for NACK retransmission.
+pub const AUDIO_NACK_CACHE_SIZE: usize = 128;
+/// Minimum interval in milliseconds before resending the same audio sequence number on NACK.
+pub const AUDIO_NACK_RESEND_COOLDOWN_MS: u64 = 30;
+/// Maximum audio NACK retransmissions emitted from a single incoming RTCP feedback packet.
+pub const AUDIO_NACK_MAX_RESEND_PER_PKT: usize = 16;
+/// Capacity of the outgoing video wire-packet ring cache used for NACK retransmission.
+pub const VIDEO_NACK_CACHE_SIZE: usize = 256;
+/// Minimum interval in milliseconds before resending the same video sequence number on NACK.
+pub const VIDEO_NACK_RESEND_COOLDOWN_MS: u64 = 30;
+/// Maximum video NACK retransmissions emitted from a single incoming RTCP feedback packet.
+pub const VIDEO_NACK_MAX_RESEND_PER_PKT: usize = 16;
+
+type AudioNackSlot = Option<(u16, Vec<u8>, Option<u64>)>;
+
+/// Bounded ring cache storing recently transmitted wire datagrams for fast NACK recovery.
+pub struct AudioNackCache {
+    slots: Vec<AudioNackSlot>,
+}
+
+impl Default for AudioNackCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioNackCache {
+    /// Allocate a fixed-size cache of `AUDIO_NACK_CACHE_SIZE` slots.
+    pub fn new() -> Self {
+        Self::with_capacity(AUDIO_NACK_CACHE_SIZE)
+    }
+
+    /// Allocate a power-of-two ring cache with at least `cap.max(16)` slots.
+    pub fn with_capacity(cap: usize) -> Self {
+        let size = cap.max(16).next_power_of_two();
+        Self {
+            slots: vec![None; size],
+        }
+    }
+
+    /// Total number of slots in this ring cache.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Store the latest wire datagram indexed by RTP sequence number.
+    pub fn insert(&mut self, seq: u16, wire: Vec<u8>) {
+        let idx = (seq as usize) & (self.slots.len() - 1);
+        self.slots[idx] = Some((seq, wire, None));
+    }
+
+    /// Borrow a cached datagram for retransmission if `seq` matches and cooldown has elapsed.
+    pub fn take_for_resend(
+        &mut self,
+        seq: u16,
+        now_ms: u64,
+        min_interval_ms: u64,
+    ) -> Option<&[u8]> {
+        let idx = (seq as usize) & (self.slots.len() - 1);
+        let slot = self.slots[idx].as_mut()?;
+        if slot.0 != seq {
+            return None;
+        }
+        if let Some(last_ms) = slot.2 {
+            if now_ms.saturating_sub(last_ms) < min_interval_ms {
+                return None;
+            }
+        }
+        slot.2 = Some(now_ms);
+        Some(slot.1.as_slice())
+    }
+}
+
+/// Tracker that records incoming RTP TWCC sequence numbers and emits RTCP feedback (`PT=205, FMT=15`).
+pub struct TwccFeedbackTracker {
+    last_unwrapped: Option<i64>,
+    pending: BTreeMap<i64, u64>,
+    fb_pkt_count: u8,
+}
+
+impl Default for TwccFeedbackTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TwccFeedbackTracker {
+    /// Construct an empty TWCC feedback tracker.
+    pub fn new() -> Self {
+        Self {
+            last_unwrapped: None,
+            pending: BTreeMap::new(),
+            fb_pkt_count: 0,
+        }
+    }
+
+    /// Record arrival timestamp in microseconds for an incoming 16-bit TWCC sequence number.
+    pub fn record(&mut self, twcc_seq: u16, arrival_us: u64) {
+        let unwrapped = match self.last_unwrapped {
+            None => {
+                let u = twcc_seq as i64;
+                self.last_unwrapped = Some(u);
+                u
+            }
+            Some(prev) => {
+                let diff = twcc_seq.wrapping_sub(prev as u16) as i16 as i64;
+                let u = prev + diff;
+                if u > prev {
+                    self.last_unwrapped = Some(u);
+                }
+                u
+            }
+        };
+        self.pending.insert(unwrapped, arrival_us);
+        while self.pending.len() > 256 {
+            let _ = self.pending.pop_first();
+        }
+    }
+
+    /// Return true when at least one unacknowledged TWCC packet has been recorded.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Build a transport-wide congestion control RTCP feedback packet (`PT=205, FMT=15`).
+    pub fn build_feedback(&mut self, sender_ssrc: u32, media_ssrc: u32) -> Option<Vec<u8>> {
+        let (&first_seq, &first_recv_us) = self.pending.iter().next()?;
+        let max_span_end = first_seq + 63;
+        let last_seq = *self.pending.range(..=max_span_end).next_back()?.0;
+        let count = (last_seq - first_seq + 1) as u16;
+        let ref_64ms_full = first_recv_us / 64_000;
+        let ref_time_24 = (ref_64ms_full & 0x00FF_FFFF) as u32;
+        let ref_be = ref_time_24.to_be_bytes();
+        let mut prev_ticks = (ref_64ms_full * 256) as i64;
+
+        let mut symbols: Vec<u16> = Vec::with_capacity(count as usize);
+        let mut deltas: Vec<u8> = Vec::with_capacity(count as usize * 2);
+        for s in first_seq..=last_seq {
+            if let Some(&recv_us) = self.pending.get(&s) {
+                let pkt_ticks = (recv_us / 250) as i64;
+                let delta = pkt_ticks - prev_ticks;
+                if (0..=255).contains(&delta) {
+                    symbols.push(1);
+                    deltas.push(delta as u8);
+                    prev_ticks += delta;
+                } else {
+                    let clamped = delta.clamp(-32_768, 32_767);
+                    symbols.push(2);
+                    deltas.extend_from_slice(&(clamped as i16).to_be_bytes());
+                    prev_ticks += clamped;
+                }
+            } else {
+                symbols.push(0);
+            }
+        }
+
+        let mut pkt = Vec::with_capacity(24 + (symbols.len().div_ceil(7)) * 2 + deltas.len() + 4);
+        pkt.extend_from_slice(&[0x8F, 205, 0, 0]);
+        pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+        pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+        pkt.extend_from_slice(&(first_seq as u16).to_be_bytes());
+        pkt.extend_from_slice(&count.to_be_bytes());
+        pkt.extend_from_slice(&[ref_be[1], ref_be[2], ref_be[3], self.fb_pkt_count]);
+
+        for chunk in symbols.chunks(7) {
+            let mut word: u16 = 0xC000;
+            for (pos, &sym) in chunk.iter().enumerate() {
+                word |= (sym & 0x03) << (12 - 2 * pos);
+            }
+            pkt.extend_from_slice(&word.to_be_bytes());
+        }
+        pkt.extend_from_slice(&deltas);
+
+        let rem = pkt.len() % 4;
+        if rem != 0 {
+            let pad = 4 - rem;
+            pkt[0] |= 0x20;
+            for _ in 0..(pad - 1) {
+                pkt.push(0);
+            }
+            pkt.push(pad as u8);
+        }
+        let words_minus_1 = ((pkt.len() / 4) - 1) as u16;
+        pkt[2..4].copy_from_slice(&words_minus_1.to_be_bytes());
+
+        self.fb_pkt_count = self.fb_pkt_count.wrapping_add(1);
+        self.pending = self.pending.split_off(&(last_seq + 1));
+        Some(pkt)
+    }
+}
+
 /// Build `ZRTPPacket::initZRTPPacketIncallNegotiateInfo` (`0x4ad5a0` / `0x48c9e0` in `libzrtc.so`):
 /// `cmd = 0x0020`, `sub_cmd = 0x14`, payload = `[seq: u32 BE, count=2: u8, H264DecCapacityInfo(720p,30fps), NegoNetworkInfo(1)]`.
 fn build_zrtp_incall_negotiate_packet(call_id: u32, relay_token: u32, nego_seq: u32) -> Vec<u8> {
@@ -1258,355 +1772,6 @@ fn build_zrtp_incall_negotiate_packet(call_id: u32, relay_token: u32, nego_seq: 
     pkt.extend_from_slice(&(body.len() as u32).to_le_bytes());
     pkt.extend_from_slice(&body);
     pkt
-}
-
-/// Choose the active capture camera device, falling back to the first non-failed enumerated camera
-/// when `selected` is empty or refers to a disconnected device.
-pub fn resolve_capture_camera_device(
-    selected: &str,
-    cams: &[String],
-    failed: &[String],
-) -> Option<String> {
-    let sel = selected.trim();
-    if !sel.is_empty()
-        && !failed.iter().any(|f| f == sel)
-        && (cams.is_empty() || cams.iter().any(|c| c == sel))
-    {
-        return Some(sel.to_string());
-    }
-    cams.iter().find(|c| !failed.iter().any(|f| f == *c)).cloned()
-}
-
-fn spawn_ffmpeg_stderr_logger(tag: &'static str, stderr: Option<std::process::ChildStderr>) {
-    let Some(mut err) = stderr else {
-        return;
-    };
-    thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = [0u8; 512];
-        let mut chunks = 0u32;
-        while let Ok(n) = err.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            chunks += 1;
-            if chunks <= 20 {
-                let text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                if !text.is_empty() {
-                    crate::voip_log::line(tag, format!("ffmpeg: {text}"));
-                }
-            }
-        }
-    });
-}
-
-/// Spawn a background webcam capture thread via `ffmpeg -f dshow` (on Windows) that encodes live 320x240 15fps
-/// Constrained Baseline H.264 access units for RTP transmission AND decodes a local PIP preview for the call window.
-fn spawn_camera_capture_thread(
-    stop: Arc<AtomicBool>,
-    cam_enabled: Arc<AtomicBool>,
-    want_keyframe: Arc<AtomicBool>,
-    cam_au_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    gui_tx: Option<crate::gui::GuiTx>,
-    egui_ctx: Option<eframe::egui::Context>,
-) {
-    thread::spawn(move || {
-        use std::io::Read;
-        use std::process::Stdio;
-
-        let mut current_dev = String::new();
-        let mut child_opt: Option<std::process::Child> = None;
-        let mut failed_devs: Vec<String> = Vec::new();
-        let mut read_buf = [0u8; 8192];
-        let mut stream_acc: Vec<u8> = Vec::with_capacity(65536);
-        let mut warned_missing = false;
-        let mut refreshed_empty_cams = false;
-
-        // Optional local preview decoder (`ffmpeg` H.264 -> 240x180 RGBA)
-        let (prev_tx, prev_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(15);
-        if let (Some(gtx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
-            let stop_p = stop.clone();
-            thread::spawn(move || {
-                run_local_preview_decoder(stop_p, prev_rx, gtx, ctx);
-            });
-        }
-
-        while !stop.load(Ordering::Relaxed) {
-            if !cam_enabled.load(Ordering::Relaxed) {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                thread::sleep(Duration::from_millis(80));
-                continue;
-            }
-
-            if !is_ffmpeg_available() {
-                if !warned_missing {
-                    warned_missing = true;
-                    crate::voip_log::line(
-                        "VCAM",
-                        "ffmpeg not found in PATH or standard install dirs; camera capture unavailable",
-                    );
-                    if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
-                            "⚠️ Không tìm thấy ffmpeg trong PATH để bật Camera (cài bằng: winget install Gyan.FFmpeg)".into(),
-                        ));
-                    }
-                    if let Some(ref ctx) = egui_ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-
-            let desired = {
-                let sel = selected_camera_device();
-                let (_, mut cams) = list_media_devices(false);
-                if cams.is_empty() && !refreshed_empty_cams {
-                    refreshed_empty_cams = true;
-                    cams = list_media_devices(true).1;
-                }
-                resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
-            };
-            if desired.is_empty() {
-                if !warned_missing {
-                    warned_missing = true;
-                    crate::voip_log::line("VCAM", "no available camera device found");
-                    if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
-                            "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
-                        ));
-                    }
-                    if let Some(ref ctx) = egui_ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                thread::sleep(Duration::from_millis(250));
-                continue;
-            }
-
-            if child_opt.is_none() || current_dev != desired {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                current_dev = desired.clone();
-                stream_acc.clear();
-
-                let mut cmd = ffmpeg_command();
-                cmd.args(["-hide_banner", "-loglevel", "error"]);
-                #[cfg(target_os = "windows")]
-                cmd.args([
-                    "-f",
-                    "dshow",
-                    "-rtbufsize",
-                    "32M",
-                    "-i",
-                    &format!("video={current_dev}"),
-                ]);
-                #[cfg(target_os = "macos")]
-                cmd.args([
-                    "-f",
-                    "avfoundation",
-                    "-framerate",
-                    "30",
-                    "-i",
-                    &format!("{current_dev}:none"),
-                ]);
-                #[cfg(target_os = "linux")]
-                cmd.args(["-f", "v4l2", "-i", &current_dev]);
-                cmd.args([
-                    "-vf",
-                    "fps=15,scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-profile:v",
-                    "baseline",
-                    "-level",
-                    "3.0",
-                    "-b:v",
-                    "260k",
-                    "-maxrate",
-                    "320k",
-                    "-bufsize",
-                    "640k",
-                    "-x264-params",
-                    "keyint=10:min-keyint=1:bframes=0:ref=1:cabac=0:sliced-threads=0:scenecut=0:aud=1:repeat-headers=1",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-                match cmd.spawn() {
-                    Ok(mut c) => {
-                        warned_missing = false;
-                        spawn_ffmpeg_stderr_logger("VCAM", c.stderr.take());
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!("started webcam capture: {current_dev}"),
-                        );
-                        let _ = want_keyframe.swap(false, Ordering::Relaxed);
-                        child_opt = Some(c);
-                    }
-                    Err(e) => {
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!("webcam spawn failed ({current_dev}): {e}"),
-                        );
-                        if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
-                            failed_devs.push(current_dev.clone());
-                        }
-                        thread::sleep(Duration::from_millis(500));
-                        continue;
-                    }
-                }
-            }
-
-            let Some(child) = &mut child_opt else {
-                continue;
-            };
-            let Some(stdout) = &mut child.stdout else {
-                child_opt = None;
-                continue;
-            };
-            match stdout.read(&mut read_buf) {
-                Ok(0) | Err(_) => {
-                    let _ = child.kill();
-                    let status = child.wait().ok();
-                    child_opt = None;
-                    if stream_acc.is_empty()
-                        && !current_dev.is_empty()
-                        && !failed_devs.contains(&current_dev)
-                    {
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!(
-                                "webcam device produced 0 bytes (exit={status:?}), marking failed: {current_dev}"
-                            ),
-                        );
-                        failed_devs.push(current_dev.clone());
-                    } else if !stop.load(Ordering::Relaxed) && cam_enabled.load(Ordering::Relaxed) {
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!("webcam ffmpeg stream closed unexpectedly (dev={current_dev}, exit={status:?})"),
-                        );
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(n) => {
-                    stream_acc.extend_from_slice(&read_buf[..n]);
-                    while let Some(pos) = find_aud_delimiter(&stream_acc, 6) {
-                        let chunk = stream_acc[..pos].to_vec();
-                        stream_acc.drain(..pos);
-                        let clean = strip_leading_aud(&chunk);
-                        if !clean.is_empty() {
-                            if let Ok(mut sh) = SHARED_CAM_H264.lock() {
-                                sh.0 = sh.0.wrapping_add(1);
-                                if au_has_idr(&clean) {
-                                    sh.2 = clean.clone();
-                                }
-                                sh.1 = clean.clone();
-                            }
-                            let _ = prev_tx.try_send(clean.clone());
-                            let _ = cam_au_tx.try_send(clean);
-                        }
-                    }
-                    if stream_acc.len() > 262_144 {
-                        stream_acc.clear();
-                    }
-                }
-            }
-        }
-        if let Some(mut c) = child_opt.take() {
-            let _ = c.kill();
-        }
-    });
-}
-
-fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
-    if buf.len() < start_from + 6 {
-        return None;
-    }
-    for i in start_from..=buf.len() - 6 {
-        if buf[i] == 0
-            && buf[i + 1] == 0
-            && buf[i + 2] == 0
-            && buf[i + 3] == 1
-            && (buf[i + 4] & 0x1F) == 9
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn strip_leading_aud(au: &[u8]) -> Vec<u8> {
-    if au.len() >= 6 && au[0..4] == [0, 0, 0, 1] && (au[4] & 0x1F) == 9 {
-        normalize_annexb_au_4byte(&au[6..])
-    } else {
-        normalize_annexb_au_4byte(au)
-    }
-}
-
-/// Normalize an H.264 Annex-B Access Unit so that:
-/// 1) Both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes are parsed.
-/// 2) AUD (`nal_type == 9`) and SEI (`nal_type == 6`) NAL units are stripped.
-/// 3) Every remaining NAL unit (`SPS=7`, `PPS=8`, `IDR=5`, `Slice=1`) is prefixed with a 4-byte `00 00 00 01` start code.
-fn normalize_annexb_au_4byte(au: &[u8]) -> Vec<u8> {
-    let mut nal_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-    let mut cur_start: Option<usize> = None;
-    while i + 3 <= au.len() {
-        let sc_len = if i + 4 <= au.len() && au[i..i + 4] == [0, 0, 0, 1] {
-            4
-        } else if au[i..i + 3] == [0, 0, 1] {
-            3
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(s) = cur_start {
-                if i > s {
-                    nal_ranges.push((s, i));
-                }
-            }
-            cur_start = Some(i + sc_len);
-            i += sc_len;
-        } else {
-            i += 1;
-        }
-    }
-    if let Some(s) = cur_start {
-        if au.len() > s {
-            nal_ranges.push((s, au.len()));
-        }
-    }
-    if nal_ranges.is_empty() {
-        return au.to_vec();
-    }
-    let mut out = Vec::with_capacity(au.len() + nal_ranges.len() * 2);
-    for (s, e) in nal_ranges {
-        let nal = &au[s..e];
-        if nal.is_empty() {
-            continue;
-        }
-        let nal_type = nal[0] & 0x1F;
-        if nal_type == 6 || nal_type == 9 {
-            continue;
-        }
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-        out.extend_from_slice(nal);
-    }
-    out
 }
 
 static GROUP_SRTP_KEY: Mutex<Option<(String, bool)>> = Mutex::new(None);
@@ -1737,136 +1902,6 @@ impl SrtpContext {
 
 pub(crate) type VideoFrameTx = crate::gui::GuiTx;
 
-fn emit_sticker_image_ready(
-    gui_tx: &VideoFrameTx,
-    egui_ctx: &eframe::egui::Context,
-    key: String,
-    image: eframe::egui::ColorImage,
-) {
-    let _ = gui_tx.send(crate::gui::GuiEvent::StickerImageReady { key, image });
-    egui_ctx.request_repaint();
-}
-
-fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
-    if let Some(tx) = gui_tx {
-        let _ = tx.send(crate::gui::GuiEvent::StickerImageFailed {
-            key,
-            permanent: false,
-        });
-    }
-}
-
-fn run_local_preview_decoder(
-    stop: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    gui_tx: VideoFrameTx,
-    egui_ctx: eframe::egui::Context,
-) {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-
-    const PREV_W: usize = 240;
-    const PREV_H: usize = 180;
-    const PREV_BYTES: usize = PREV_W * PREV_H * 4;
-
-    let first_au = loop {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(au) => break au,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-    };
-
-    let mut cmd = ffmpeg_command();
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-flags",
-        "low_delay",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
-        "-f",
-        "h264",
-        "-i",
-        "pipe:0",
-        "-vf",
-        "scale=240:180:force_original_aspect_ratio=decrease,pad=240:180:(ow-iw)/2:(oh-ih)/2",
-        "-fps_mode",
-        "passthrough",
-        "-pix_fmt",
-        "rgba",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            crate::voip_log::line("LPDEC", format!("ffmpeg spawn failed: {e}"));
-            return;
-        }
-    };
-    crate::voip_log::line("LPDEC", "ffmpeg local preview decoder started");
-    spawn_ffmpeg_stderr_logger("LPDEC", child.stderr.take());
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    let stop_w = stop.clone();
-    thread::spawn(move || {
-        if stdin.write_all(H264_AUD).is_err() || stdin.write_all(&first_au).is_err() {
-            crate::voip_log::line("LPDEC", "ffmpeg stdin failed on first AU");
-            return;
-        }
-        let _ = stdin.flush();
-        while !stop_w.load(Ordering::Relaxed) {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(au) => {
-                    if stdin.write_all(H264_AUD).is_err() || stdin.write_all(&au).is_err() {
-                        crate::voip_log::line("LPDEC", "ffmpeg stdin closed while feeding AU");
-                        break;
-                    }
-                    let _ = stdin.flush();
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
-
-    let mut frame = vec![0u8; PREV_BYTES];
-    while !stop.load(Ordering::Relaxed) {
-        if stdout.read_exact(&mut frame).is_ok() {
-            let (cw, ch, cropped) = trim_black_borders(&frame, PREV_W, PREV_H);
-            let img = eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
-            emit_sticker_image_ready(&gui_tx, &egui_ctx, "call_local_video".to_string(), img);
-        } else {
-            if !stop.load(Ordering::Relaxed) {
-                crate::voip_log::line("LPDEC", "ffmpeg local preview stdout closed early");
-            }
-            break;
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// Result counters of every UDP send. They used to be dropped silently (`let _ = try_send_to`) while the
 /// RTP sequence number still advanced. The peer's RTCP reported ~78% loss of our audio and video, in
 /// bursts that hit both streams at once; whether any of that is a failed local send is **unknown** until
@@ -1902,7 +1937,7 @@ fn send_dgram(
 /// True if a (compound) RTCP packet contains a PLI (PSFB fmt 1) or FIR (PSFB fmt 4).
 
 /// Extract the Opus payload slice from a standard RFC 3550 RTP v2 packet (handling CSRC & header extensions).
-fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
+pub fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
     if rtp.len() < 12 || (rtp[0] & 0xC0) != 0x80 {
         return None;
     }
@@ -1931,42 +1966,6 @@ fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Choose the outbound H.264 access unit for one 66ms video TX tick.
-/// Returns `None` whenever `cam_enabled` is false so disabled cameras do not emit placeholder video.
-fn select_outbound_video_au(
-    cam_enabled: bool,
-    latest_cam_au: Option<Vec<u8>>,
-    has_live_cam_idr: bool,
-    force_kf: bool,
-    vid_gop_pos: &mut usize,
-    vid_idr_parity: &mut u8,
-) -> Option<Vec<u8>> {
-    if !cam_enabled {
-        return None;
-    }
-    if let Some(au) = latest_cam_au {
-        return Some(au);
-    }
-    if has_live_cam_idr {
-        return None;
-    }
-    let idr_nal = if (*vid_idr_parity & 1) == 0 {
-        H264_IDR
-    } else {
-        H264_IDR_ALT
-    };
-    let p_nal = H264_PSLICES[(*vid_gop_pos).min(H264_PSLICES.len() - 1)];
-    if force_kf {
-        *vid_idr_parity = vid_idr_parity.wrapping_add(1);
-        *vid_gop_pos = 0;
-        Some(annexb_au(&[H264_SPS, H264_PPS, idr_nal]))
-    } else {
-        *vid_gop_pos += 1;
-        Some(annexb_au(&[p_nal]))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
@@ -1984,10 +1983,12 @@ fn run_media_loop(
     is_video: bool,
     gui_tx: Option<crate::gui::GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
+    video_session: Arc<crate::native_video_session::VideoSession>,
 ) {
-    let (h264_tx, h264_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(120);
-    let (cam_au_tx, cam_au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-    let video_synced = Arc::new(AtomicBool::new(false));
+    let camera = video_session.subscribe(&cam_enabled);
+    let video_generation = video_session.generation;
+    let primary_video_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
+    let video_synced = primary_video_queue.synced.clone();
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let mut decoder_active = false;
     let tex_key = if slot_idx == 0 {
@@ -1997,25 +1998,15 @@ fn run_media_loop(
     };
     if let (Some(tx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
         let stop_v = stop.clone();
-        let synced_v = video_synced.clone();
+        let queue_v = primary_video_queue.clone();
         decoder_active = true;
         thread::spawn(move || {
-            run_h264_ffmpeg_decoder(stop_v, h264_rx, tx, ctx, synced_v, tex_key);
+            run_h264_native_decoder(stop_v, queue_v, tx, ctx, tex_key, video_generation);
         });
     }
     let gui_tx_extra = gui_tx.clone();
     let egui_ctx_extra = egui_ctx.clone();
-    if slot_idx == 0 {
-        spawn_camera_capture_thread(
-            stop.clone(),
-            cam_enabled.clone(),
-            want_keyframe.clone(),
-            cam_au_tx,
-            gui_tx,
-            egui_ctx,
-        );
-    }
-    let mut fu_a_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut primary_video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
     let preferred_mic = selected_mic_device();
     let input_dev = host
@@ -2063,31 +2054,25 @@ fn run_media_loop(
     let out_rate = out_cfg.sample_rate().0.max(8000);
     let out_channels = (out_cfg.channels() as usize).max(1);
 
-    let input_buf: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
-    let output_buf: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
+    let input_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
+        BoundedAudioBuffer::new(CAPTURE_MAX_SAMPLES, CAPTURE_TARGET_SAMPLES),
+    ));
+    let output_buf: Arc<Mutex<BoundedAudioBuffer>> = Arc::new(Mutex::new(
+        BoundedAudioBuffer::new(PLAYBACK_MAX_SAMPLES, PLAYBACK_TARGET_SAMPLES),
+    ));
     let ib = input_buf.clone();
+    let mut cap_resampler = CaptureResampler::new(in_rate, SAMPLE_RATE, in_channels);
+    let mut cap_scratch: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
 
     // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
     let input_stream = match input_dev.build_input_stream(
         &in_cfg.into(),
         move |data: &[f32], _| {
-            if let Ok(mut b) = ib.lock() {
-                let total_frames = data.len() / in_channels;
-                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
-                let out_frames = (total_frames as f32 / step) as usize;
-                for i in 0..out_frames {
-                    let src_idx = ((i as f32 * step) as usize).min(total_frames.saturating_sub(1));
-                    let mut sum = 0.0_f32;
-                    for ch in 0..in_channels {
-                        sum += data[src_idx * in_channels + ch];
-                    }
-                    b.push(sum / in_channels as f32);
-                }
-                if b.len() > FRAME_SAMPLES * 25 {
-                    let drop_n = b.len() - FRAME_SAMPLES * 25;
-                    b.drain(0..drop_n);
+            cap_scratch.clear();
+            cap_resampler.process(data, &mut cap_scratch);
+            if !cap_scratch.is_empty() {
+                if let Ok(mut b) = ib.lock() {
+                    b.push_samples(&cap_scratch);
                 }
             }
         },
@@ -2106,33 +2091,14 @@ fn run_media_loop(
 
     // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
     let ob2 = output_buf.clone();
+    let mut pb_resampler = PlaybackResampler::new(SAMPLE_RATE, out_rate, out_channels);
     let output_stream = match output_dev.build_output_stream(
         &out_cfg.into(),
         move |data: &mut [f32], _| {
             if let Ok(mut b) = ob2.lock() {
-                let out_frames = data.len() / out_channels;
-                let step = SAMPLE_RATE as f32 / out_rate as f32;
-                let mut consumed = 0usize;
-                for i in 0..out_frames {
-                    let src_idx = (i as f32 * step) as usize;
-                    let sample = if src_idx < b.len() {
-                        consumed = consumed.max(src_idx + 1);
-                        b[src_idx]
-                    } else {
-                        0.0
-                    };
-                    for ch in 0..out_channels {
-                        data[i * out_channels + ch] = sample;
-                    }
-                }
-                if consumed > 0 {
-                    let drain_n = consumed.min(b.len());
-                    b.drain(0..drain_n);
-                }
+                pb_resampler.fill_output(&mut b, data);
             } else {
-                for s in data.iter_mut() {
-                    *s = 0.0;
-                }
+                data.fill(0.0);
             }
         },
         |e| eprintln!("output stream err {e}"),
@@ -2149,7 +2115,13 @@ fn run_media_loop(
     }
 
     let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
-        Ok(e) => e,
+        Ok(mut e) => {
+            let _ = e.set_bitrate(opus::Bitrate::Bits(24_000));
+            let _ = e.set_complexity(5);
+            let _ = e.set_inband_fec(true);
+            let _ = e.set_packet_loss_perc(10);
+            e
+        }
         Err(e) => {
             eprintln!("media: encoder err {e}");
             return;
@@ -2172,21 +2144,39 @@ fn run_media_loop(
     };
     let rtp_sock_addr = rtp_addr.parse::<std::net::SocketAddr>().ok();
     let rtcp_sock_addr = rtcp_addr.parse::<std::net::SocketAddr>().ok();
-    let mut last_rtcp = std::time::Instant::now() - Duration::from_secs(2);
+    let call_started_at = std::time::Instant::now();
+    let mut last_rtcp = call_started_at - Duration::from_secs(1);
+    let mut last_nego = call_started_at - Duration::from_secs(2);
+    let mut last_twcc_fb = call_started_at;
     let mut last_rtp_tx = std::time::Instant::now();
     let mut last_video_tx = std::time::Instant::now();
     let mut vid_seq: u16 = 0;
     let mut vid_ts: u32 = 0;
     let mut vid_frame_no: u32 = 0;
-    let mut vid_gop_pos: usize = 0;
-    let mut vid_idr_parity: u8 = 0;
     clear_rtcp_inbox();
-    // Reception stats for the peer's audio/video streams (they share one SSRC but have separate seq spaces),
-    // and the last Sender Report seen (for LSR/DLSR in our report blocks).
-    let mut rx_audio = RxStats::default();
-    let mut rx_video = RxStats::default();
+    if let Ok(mut b) = input_buf.lock() {
+        b.clear();
+    }
+    if let Ok(mut b) = output_buf.lock() {
+        b.clear();
+    }
+    let (flushed_stale_pkts, mut startup_ctrl) = drain_stale_udp_packets(udp_rtp_sock.as_deref());
+    let mut rx_audio = RxStats::new(SAMPLE_RATE);
+    let mut rx_video = RxStats::new(90_000);
     let mut peer_ssrc: u32 = 0;
-    let mut last_peer_sr: Option<(u32, std::time::Instant)> = None;
+    let mut last_peer_audio_sr: Option<(u32, std::time::Instant)> = None;
+    let mut last_peer_video_sr: Option<(u32, std::time::Instant)> = None;
+    let mut audio_pkts_tx: u32 = 0;
+    let mut audio_octets_tx: u32 = 0;
+    let mut twcc_tx_seq: u16 = 1;
+    let mut audio_nack_cache = AudioNackCache::new();
+    let mut video_nack_cache = AudioNackCache::with_capacity(VIDEO_NACK_CACHE_SIZE);
+    let mut twcc_rx = TwccFeedbackTracker::new();
+    let mut nack_rx: u32 = 0;
+    let mut nack_rtx: u32 = 0;
+    let mut video_nack_rx: u32 = 0;
+    let mut video_nack_rtx: u32 = 0;
+    let mut twcc_fb_sent: u32 = 0;
     let mut vid_pkts_tx: u32 = 0;
     let mut vid_octets_tx: u32 = 0;
     let mut wl = crate::voip_log::WireLog::new();
@@ -2203,7 +2193,7 @@ fn run_media_loop(
     crate::voip_log::line(
         "CALL",
         format!(
-            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 max_payload={RTP_MAX_PAYLOAD}",
+            "media start rtp={rtp_addr} rtcp={rtcp_addr} video={is_video} caller={is_caller} relay_token={} tx_video_pt={VIDEO_PT} tx_frag_pt={VIDEO_PT_FRAG} video_format=annexb-au tx_audio_pt=112 max_payload={RTP_MAX_PAYLOAD} in_rate={in_rate} in_ch={in_channels} out_rate={out_rate} out_ch={out_channels} flushed_stale={flushed_stale_pkts}",
             relay_token != 0
         ),
     );
@@ -2217,16 +2207,11 @@ fn run_media_loop(
         std::collections::VecDeque::with_capacity(64);
     let mut nego_seq: u32 = 1;
     let mut last_cam_idr: Option<Vec<u8>> = None;
-    let mut last_shared_cam_seq: u64 = 0;
+    let mut outbound_cam_queue = OutboundVideoQueue::new(32);
+    let mut logged_first_cam_tx = false;
     let mut primary_video_ssrc: u32 = 0;
     let mut last_primary_vid_rx: Option<std::time::Instant> = None;
-    let mut extra_vid_streams: Vec<(
-        u32,
-        String,
-        Vec<u8>,
-        std::sync::mpsc::SyncSender<Vec<u8>>,
-        Option<std::time::Instant>,
-    )> = Vec::new();
+    let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
@@ -2234,15 +2219,12 @@ fn run_media_loop(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        let mut frame: Vec<f32> = {
-            let mut b = input_buf.lock().unwrap();
-            if b.len() >= FRAME_SAMPLES {
-                b.drain(0..FRAME_SAMPLES).collect()
-            } else {
-                Vec::new()
-            }
-        };
-        if frame.is_empty() && last_rtp_tx.elapsed() >= Duration::from_millis(20) {
+        let mut frame: Vec<f32> = input_buf
+            .lock()
+            .ok()
+            .and_then(|mut b| b.pop_frame(FRAME_SAMPLES))
+            .unwrap_or_default();
+        if frame.is_empty() && last_rtp_tx.elapsed() >= Duration::from_millis(30) {
             frame = vec![0.0_f32; FRAME_SAMPLES];
         }
         if frame.len() == FRAME_SAMPLES {
@@ -2266,36 +2248,44 @@ fn run_media_loop(
                     let mut rtp_pkt = if is_group_sfu {
                         build_group_audio_rtp_packet(112, seq, ts, ssrc, ntp_now(), &out[..n])
                     } else {
-                        let mut p = Vec::with_capacity(12 + n);
-                        p.push(0x80); // V=2, P=0, X=0, CC=0
-                        p.push(112); // payload type 112 (opus/16000/1)
-                        p.extend_from_slice(&seq.to_be_bytes());
-                        p.extend_from_slice(&ts.to_be_bytes());
-                        p.extend_from_slice(&ssrc.to_be_bytes());
-                        p.extend_from_slice(&out[..n]);
-                        p
+                        let pkt = build_rtp_packet_with_twcc(
+                            112,
+                            seq == 0,
+                            seq,
+                            ts,
+                            ssrc,
+                            twcc_tx_seq,
+                            &out[..n],
+                        );
+                        twcc_tx_seq = twcc_tx_seq.wrapping_add(1);
+                        pkt
                     };
                     if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
                             srtp.crypt_rtp_packet(&mut rtp_pkt);
                         }
                     }
+                    audio_pkts_tx = audio_pkts_tx.wrapping_add(1);
+                    audio_octets_tx = audio_octets_tx.wrapping_add(n as u32);
 
                     if let (Some(tsock), Some(target)) = (&udp_rtp_sock, rtp_sock_addr) {
                         if relay_token != 0 {
-                            let type_byte: u8 = 0x03; // `ZRTPPacket::initZRTPPacketAudio` (`isRtcp=false`)
+                            let type_byte: u8 = 0x03;
                             let mut wire = Vec::with_capacity(5 + rtp_pkt.len());
                             wire.push(type_byte);
                             wire.extend_from_slice(&relay_token.to_le_bytes());
                             wire.extend_from_slice(&rtp_pkt);
                             send_dgram(tsock, &wire, target, &mut txs);
                             wl.rtp(">", type_byte, wire.len(), &rtp_addr, &rtp_pkt);
+                            audio_nack_cache.insert(seq, wire);
                         } else {
                             send_dgram(tsock, &rtp_pkt, target, &mut txs);
                             wl.rtp(">", rtp_pkt[0], rtp_pkt.len(), &rtp_addr, &rtp_pkt);
+                            audio_nack_cache.insert(seq, rtp_pkt);
                         }
                     } else if let Some(fsock) = &fallback_sock {
                         let _ = fsock.send_to(&rtp_pkt, &rtp_addr);
+                        audio_nack_cache.insert(seq, rtp_pkt);
                     }
                     seq = seq.wrapping_add(1);
                     ts = ts.wrapping_add(FRAME_SAMPLES as u32);
@@ -2304,52 +2294,42 @@ fn run_media_loop(
             }
         }
 
-        // One Annex-B access unit per frame: `PT 97` when it fits `RTP_MAX_PAYLOAD`, else `PT 98` fragments
-        // (see `packetize_zalo_au`); marker bit only on the last packet of the frame.
-        // A PLI/FIR from the peer (RTCP inbox, or RTP socket if the relay mixes them) forces an immediate SPS+PPS+IDR.
-        if (is_video || cam_enabled.load(Ordering::Relaxed))
-            && last_video_tx.elapsed() >= Duration::from_millis(66)
-        {
-            last_video_tx = std::time::Instant::now();
-            let cam_on = cam_enabled.load(Ordering::Relaxed);
-            let force_kf = vid_frame_no == 0
-                || vid_gop_pos >= H264_PSLICES.len()
-                || vid_frame_no % VIDEO_IDR_INTERVAL_FRAMES == 0
-                || want_keyframe.swap(false, Ordering::Relaxed);
-
-            // Drain latest live webcam access unit if available (or read shared webcam stream for extra legs)
-            let mut latest_cam_au: Option<Vec<u8>> = None;
-            while let Ok(au) = cam_au_rx.try_recv() {
-                if cam_on {
+        let cam_on = cam_enabled.load(Ordering::Relaxed);
+        if !cam_on {
+            while camera.try_recv().is_some() {}
+            outbound_cam_queue.clear();
+            last_cam_idr = None;
+            logged_first_cam_tx = false;
+        }
+        if is_video || cam_on {
+            if cam_on {
+                while let Some(au) = camera.try_recv() {
                     if au_has_idr(&au) {
                         last_cam_idr = Some(au.clone());
                     }
-                    latest_cam_au = Some(au);
+                    outbound_cam_queue.push(au);
                 }
             }
-            if !cam_on {
-                last_cam_idr = None;
-            } else if latest_cam_au.is_none() && slot_idx > 0 {
-                if let Ok(sh) = SHARED_CAM_H264.lock() {
-                    if !sh.2.is_empty() {
-                        last_cam_idr = Some(sh.2.clone());
-                    }
-                    if sh.0 != last_shared_cam_seq && !sh.1.is_empty() {
-                        last_shared_cam_seq = sh.0;
-                        latest_cam_au = Some(sh.1.clone());
-                    }
+            let vid_elapsed = last_video_tx.elapsed();
+            let live_au = if cam_on {
+                outbound_cam_queue.pop_next()
+            } else {
+                None
+            };
+            let check_keyframe =
+                live_au.is_some() || vid_elapsed >= Duration::from_millis(VIDEO_TX_INTERVAL_MS);
+            if cam_on && check_keyframe {
+                let force_kf = vid_frame_no == 0
+                    || vid_frame_no % VIDEO_IDR_INTERVAL_FRAMES == 0
+                    || want_keyframe.swap(false, Ordering::Relaxed);
+                if force_kf {
+                    camera.request_keyframe();
                 }
             }
-            let au_opt = select_outbound_video_au(
-                cam_on,
-                latest_cam_au,
-                last_cam_idr.is_some(),
-                force_kf,
-                &mut vid_gop_pos,
-                &mut vid_idr_parity,
-            );
+            let au_opt = live_au;
 
             if let Some(au_bytes) = au_opt {
+                last_video_tx = std::time::Instant::now();
                 let is_group_sfu = rtp_addr.ends_with(":3000") || rtcp_addr.ends_with(":3500");
                 let payloads = packetize_zalo_au(&au_bytes, RTP_MAX_PAYLOAD);
                 let last = payloads.len().saturating_sub(1);
@@ -2369,54 +2349,83 @@ fn run_media_loop(
                             payload,
                         )
                     } else {
-                        build_rtp_packet(*vpt, i == last, vid_seq, vid_ts, vid_ssrc, payload)
+                        let pkt = build_rtp_packet_with_twcc(
+                            *vpt,
+                            i == last,
+                            vid_seq,
+                            vid_ts,
+                            vid_ssrc,
+                            twcc_tx_seq,
+                            payload,
+                        );
+                        twcc_tx_seq = twcc_tx_seq.wrapping_add(1);
+                        pkt
                     };
                     if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
                             srtp.crypt_rtp_packet(&mut vpkt);
                         }
                     }
+                    let pkt_seq = vid_seq;
                     vid_seq = vid_seq.wrapping_add(1);
                     vid_pkts_tx = vid_pkts_tx.wrapping_add(1);
                     vid_octets_tx = vid_octets_tx.wrapping_add(payload.len() as u32);
                     if let (Some(tsock), Some(target)) = (&udp_rtp_sock, rtp_sock_addr) {
                         if relay_token != 0 {
-                            let type_byte: u8 = 0x0D; // `ZRTPPacket::initZRTPPacketVideo` (`isRtcp=false`)
+                            let type_byte: u8 = 0x0D;
                             let mut wire = Vec::with_capacity(5 + vpkt.len());
                             wire.push(type_byte);
                             wire.extend_from_slice(&relay_token.to_le_bytes());
                             wire.extend_from_slice(&vpkt);
                             send_dgram(tsock, &wire, target, &mut txs);
                             wl.rtp(">", type_byte, wire.len(), &rtp_addr, &vpkt);
+                            video_nack_cache.insert(pkt_seq, wire);
                         } else {
                             send_dgram(tsock, &vpkt, target, &mut txs);
                             wl.rtp(">", vpkt[0], vpkt.len(), &rtp_addr, &vpkt);
+                            video_nack_cache.insert(pkt_seq, vpkt);
                         }
                     }
                 }
+                if cam_on && last_cam_idr.is_some() && !logged_first_cam_tx {
+                    logged_first_cam_tx = true;
+                    crate::voip_log::line(
+                        "VCAM",
+                        format!(
+                            "first live video AU sent seq={} bytes={} frags={} idr={}",
+                            vid_seq.wrapping_sub(payloads.len() as u16),
+                            au_bytes.len(),
+                            payloads.len(),
+                            au_has_idr(&au_bytes)
+                        ),
+                    );
+                }
                 vid_frame_no = vid_frame_no.wrapping_add(1);
-                vid_ts = vid_ts.wrapping_add(6000); // 90000 Hz / 15 fps
+                let ts_step = ((vid_elapsed.as_millis() as u64).clamp(15, 200) as u32).saturating_mul(90);
+                vid_ts = vid_ts.wrapping_add(ts_step);
             }
         }
-        if last_rtcp.elapsed() >= Duration::from_secs(2) {
+        if last_rtcp.elapsed() >= Duration::from_secs(1) {
             last_rtcp = std::time::Instant::now();
             if let (Some(ref rtcp_s), Some(target)) = (&udp_rtcp_sock, rtcp_sock_addr) {
-                // LSR/DLSR of the peer's last SR (RFC 3550 6.4.1); DLSR is in 1/65536 s.
-                let (lsr, dlsr) = match last_peer_sr {
+                let (aud_lsr, aud_dlsr) = match last_peer_audio_sr {
+                    Some((m, at)) => (m, (at.elapsed().as_secs_f64() * 65536.0) as u32),
+                    None => (0, 0),
+                };
+                let (vid_lsr, vid_dlsr) = match last_peer_video_sr {
                     Some((m, at)) => (m, (at.elapsed().as_secs_f64() * 65536.0) as u32),
                     None => (0, 0),
                 };
                 let mut pkts: Vec<(u8, Vec<u8>)> = Vec::new();
-                // Audio: RR (`0x05` = `initZRTPPacketAudio` with `isRtcp=true`) from our audio SSRC.
-                let mut rr = vec![0x80u8, 201, 0, 1];
-                rr.extend_from_slice(&ssrc.to_be_bytes());
-                if let Some(b) = rx_audio.block(peer_ssrc, lsr, dlsr) {
-                    rr[0] = 0x81;
-                    rr[2..4].copy_from_slice(&7u16.to_be_bytes());
-                    rr.extend_from_slice(&b);
-                }
-                pkts.push((0x05, rr));
-                // Video: SR + SDES + REMB (`0x0F` = `initZRTPPacketVideo` with `isRtcp=true`) from our video SSRC.
+                let aud_rtcp = build_audio_rtcp_sr_sdes(
+                    ssrc,
+                    ntp_now(),
+                    ts,
+                    audio_pkts_tx,
+                    audio_octets_tx,
+                    rx_audio.block(peer_ssrc, aud_lsr, aud_dlsr),
+                );
+                pkts.push((0x05, aud_rtcp));
                 if is_video || cam_enabled.load(Ordering::Relaxed) {
                     let sr = build_sender_report(
                         vid_ssrc,
@@ -2424,17 +2433,20 @@ fn run_media_loop(
                         vid_ts,
                         vid_pkts_tx,
                         vid_octets_tx,
-                        rx_video.block(peer_ssrc, lsr, dlsr),
+                        rx_video.block(peer_ssrc, vid_lsr, vid_dlsr),
                     );
                     let mut c = sr;
                     c.extend_from_slice(&build_sdes_empty(vid_ssrc));
                     if peer_ssrc != 0 {
-                        c.extend_from_slice(&build_remb(vid_ssrc, peer_ssrc, 1_500_000));
+                        c.extend_from_slice(&build_remb(vid_ssrc, peer_ssrc, VIDEO_REMB_BITRATE_BPS));
                     }
                     pkts.push((0x0F, c));
                 }
-                // Also send ZRTP IncallNegotiateInfo (`H264DecCapacityInfo(720, 30)`) on RTP socket
-                if (is_video || cam_enabled.load(Ordering::Relaxed)) && relay_token != 0 {
+                if (is_video || cam_enabled.load(Ordering::Relaxed))
+                    && relay_token != 0
+                    && last_nego.elapsed() >= Duration::from_secs(2)
+                {
+                    last_nego = std::time::Instant::now();
                     if let (Some(tsock), Some(rtarget)) = (&udp_rtp_sock, rtp_sock_addr) {
                         let nego_pkt = build_zrtp_incall_negotiate_packet(
                             partner_uid_u32,
@@ -2499,13 +2511,62 @@ fn run_media_loop(
                 }
             }
         }
+        let is_group_sfu_now = rtp_addr.ends_with(":3000") || rtcp_addr.ends_with(":3500");
+        if !is_group_sfu_now
+            && last_twcc_fb.elapsed() >= Duration::from_millis(200)
+            && twcc_rx.has_pending()
+            && peer_ssrc != 0
+        {
+            last_twcc_fb = std::time::Instant::now();
+            if let Some(fb_pkt) = twcc_rx.build_feedback(ssrc, peer_ssrc) {
+                if let (Some(ref rtcp_s), Some(target)) = (&udp_rtcp_sock, rtcp_sock_addr) {
+                    let rtcp_sender = udp_rtp_sock.as_ref().unwrap_or(rtcp_s);
+                    if relay_token != 0 {
+                        let mut wire = Vec::with_capacity(5 + fb_pkt.len());
+                        wire.push(0x05);
+                        wire.extend_from_slice(&relay_token.to_le_bytes());
+                        wire.extend_from_slice(&fb_pkt);
+                        send_dgram(rtcp_sender, &wire, target, &mut txs);
+                        if let Some(rtarget) = rtp_sock_addr {
+                            if rtarget != target {
+                                send_dgram(rtcp_sender, &wire, rtarget, &mut txs);
+                            }
+                        }
+                        wl.rtcp(
+                            ">",
+                            crate::voip_log::Via::RtcpSock,
+                            0x05,
+                            wire.len(),
+                            &rtcp_addr,
+                            &fb_pkt,
+                        );
+                    } else {
+                        send_dgram(rtcp_sender, &fb_pkt, target, &mut txs);
+                        wl.rtcp(
+                            ">",
+                            crate::voip_log::Via::RtcpSock,
+                            fb_pkt[0],
+                            fb_pkt.len(),
+                            &rtcp_addr,
+                            &fb_pkt,
+                        );
+                    }
+                    twcc_fb_sent = twcc_fb_sent.wrapping_add(1);
+                }
+            }
+        }
 
-        let mut incoming_dgrams: Vec<(crate::voip_log::Via, String, Vec<u8>)> = drain_rtcp_inbox()
-            .into_iter()
-            .map(|w| (crate::voip_log::Via::RtcpSock, rtcp_addr.clone(), w))
+        let mut incoming_dgrams: Vec<(crate::voip_log::Via, String, Vec<u8>)> = startup_ctrl
+            .drain(..)
+            .map(|(peer_s, w)| (crate::voip_log::Via::RtpSock, peer_s, w))
+            .chain(
+                drain_rtcp_inbox()
+                    .into_iter()
+                    .map(|w| (crate::voip_log::Via::RtcpSock, rtcp_addr.clone(), w)),
+            )
             .collect();
         let mut buf = [0u8; 4000];
-        for _ in 0..64 {
+        for _ in 0..128 {
             let recv_info = if let Some(tsock) = &udp_rtp_sock {
                 tsock.try_recv_from(&mut buf).ok()
             } else if let Some(fsock) = &fallback_sock {
@@ -2563,7 +2624,7 @@ fn run_media_loop(
                             nego_seq = nego_seq.wrapping_add(1);
                             send_dgram(tsock, &sub_pkt, rtarget, &mut txs);
                         }
-                        want_keyframe.store(true, Ordering::Relaxed);
+                        camera.request_keyframe();
                     }
                 }
                 continue;
@@ -2624,7 +2685,7 @@ fn run_media_loop(
                         }
                     }
                     // A partner subscribed to our video stream: force an immediate IDR keyframe!
-                    want_keyframe.store(true, Ordering::Relaxed);
+                    camera.request_keyframe();
                 }
                 continue;
             }
@@ -2632,13 +2693,67 @@ fn run_media_loop(
                 wl.unknown(via, n, &peer_s, &raw_pkt);
             }
             if let Some(inner_rtp) = unwrap_zalo_relay_rtp(&raw_pkt) {
-                // RTCP (RFC 5761 range 200..=207): react to PLI / FIR by forcing a keyframe.
                 if matches!(inner_rtp.get(1), Some(b) if (200..=207).contains(b)) {
                     if let Some(m) = sr_middle_ntp(inner_rtp) {
-                        last_peer_sr = Some((m, std::time::Instant::now()));
+                        let now_sr = std::time::Instant::now();
+                        match raw_pkt[0] {
+                            0x0F => last_peer_video_sr = Some((m, now_sr)),
+                            0x05 => last_peer_audio_sr = Some((m, now_sr)),
+                            _ => {
+                                last_peer_audio_sr = Some((m, now_sr));
+                                last_peer_video_sr = Some((m, now_sr));
+                            }
+                        }
+                    }
+                    let (expected_nack_ssrc, is_video_rtcp) = if raw_pkt[0] == 0x0F {
+                        (vid_ssrc, true)
+                    } else {
+                        (ssrc, false)
+                    };
+                    let nacks = parse_rtcp_nack_seqs(inner_rtp, expected_nack_ssrc);
+                    if !nacks.is_empty() {
+                        let now_ms = call_started_at.elapsed().as_millis() as u64;
+                        let mut resent = 0usize;
+                        let (cache, rx_counter, rtx_counter, max_resend, cooldown_ms) =
+                            if is_video_rtcp {
+                                (
+                                    &mut video_nack_cache,
+                                    &mut video_nack_rx,
+                                    &mut video_nack_rtx,
+                                    VIDEO_NACK_MAX_RESEND_PER_PKT,
+                                    VIDEO_NACK_RESEND_COOLDOWN_MS,
+                                )
+                            } else {
+                                (
+                                    &mut audio_nack_cache,
+                                    &mut nack_rx,
+                                    &mut nack_rtx,
+                                    AUDIO_NACK_MAX_RESEND_PER_PKT,
+                                    AUDIO_NACK_RESEND_COOLDOWN_MS,
+                                )
+                            };
+                        *rx_counter = rx_counter.saturating_add(nacks.len() as u32);
+                        for nseq in nacks {
+                            if resent >= max_resend {
+                                break;
+                            }
+                            if let Some(wire) = cache.take_for_resend(nseq, now_ms, cooldown_ms) {
+                                if let (Some(tsock), Some(target)) =
+                                    (&udp_rtp_sock, rtp_sock_addr)
+                                {
+                                    send_dgram(tsock, wire, target, &mut txs);
+                                    *rtx_counter = rtx_counter.saturating_add(1);
+                                    resent += 1;
+                                } else if let Some(fsock) = &fallback_sock {
+                                    let _ = fsock.send_to(wire, &rtp_addr);
+                                    *rtx_counter = rtx_counter.saturating_add(1);
+                                    resent += 1;
+                                }
+                            }
+                        }
                     }
                     if wl.rtcp("<", via, raw_pkt[0], n, &peer_s, inner_rtp) {
-                        want_keyframe.store(true, Ordering::Relaxed);
+                        camera.request_keyframe();
                         crate::call::trace_line(
                             "RTCP<",
                             format!("from={peer_s} PLI/FIR -> force IDR"),
@@ -2661,13 +2776,22 @@ fn run_media_loop(
                         recent_vid_seqs.push_back(key);
                     }
                 }
+                let is_group_sfu = rtp_addr.ends_with(":3000") || rtcp_addr.ends_with(":3500");
+                let rx_elapsed = call_started_at.elapsed();
+                let rx_now_ms = rx_elapsed.as_millis() as u64;
+                let rx_now_us = rx_elapsed.as_micros() as u64;
+                if !is_group_sfu {
+                    if let Some(twcc_seq) = extract_rtp_twcc_seq(inner_rtp) {
+                        twcc_rx.record(twcc_seq, rx_now_us);
+                    }
+                }
                 if let Some(ref h) = parsed_h {
                     if pt == 112 {
-                        rx_audio.update(h.seq);
+                        rx_audio.update_at(h.seq, h.ts, rx_now_ms);
                         peer_ssrc = h.ssrc;
                     } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) {
-                        if rx_video.update(h.seq) {
-                            pli_gap = true; // hole in the peer's video: ask for a keyframe
+                        if rx_video.update_at(h.seq, h.ts, rx_now_ms) {
+                            pli_gap = true;
                         }
                         peer_ssrc = h.ssrc;
                     }
@@ -2681,7 +2805,6 @@ fn run_media_loop(
                         format!("from={peer_s} len={n} outer=0x{:02x} pt={pt}", raw_pkt[0]),
                     );
                 }
-                let is_group_sfu = rtp_addr.ends_with(":3000") || rtcp_addr.ends_with(":3500");
                 if pt == 112 {
                     let dec_payload: Option<Vec<u8>> = if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
@@ -2699,7 +2822,7 @@ fn run_media_loop(
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
                             push_peer_bridge_audio(slot_idx, &pcm);
                             if let Ok(mut b) = output_buf.lock() {
-                                b.extend_from_slice(&pcm);
+                                b.push_samples(&pcm);
                             }
                         }
                     }
@@ -2719,13 +2842,24 @@ fn run_media_loop(
                             primary_video_ssrc = pkt_ssrc;
                         }
                         last_primary_vid_rx = Some(std::time::Instant::now());
-                        if let Some(payload) = dec_vid_payload.as_deref() {
-                            depacketize_h264(payload, &mut fu_a_buf, &h264_tx);
+                        if let (Some(payload), Some(ref h)) =
+                            (dec_vid_payload.as_deref(), parsed_h.as_ref())
+                        {
+                            if push_video_rtp_to_ingress(
+                                &mut primary_video_ingress,
+                                &primary_video_queue,
+                                h.seq,
+                                h.ts,
+                                h.marker,
+                                payload,
+                            ) {
+                                pli_gap = true;
+                            }
                         }
                     } else if slot_idx == 0 {
                         let stream_pos = extra_vid_streams
                             .iter()
-                            .position(|(ssrc, _, _, _, _)| *ssrc == pkt_ssrc);
+                            .position(|s| s.ssrc == pkt_ssrc);
                         let idx = if let Some(pos) = stream_pos {
                             Some(pos)
                         } else if extra_vid_streams.len() < 5 {
@@ -2735,21 +2869,28 @@ fn run_media_loop(
                                 let stream_num = extra_vid_streams.len() + 1;
                                 let tex_key = format!("call_remote_video_{stream_num}");
                                 let tex_key_cl = tex_key.clone();
-                                let (tx_n, rx_n) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+                                let queue_n = Arc::new(
+                                    ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default(),
+                                );
+                                let queue_n_bg = queue_n.clone();
                                 let stop_vn = stop.clone();
-                                let synced_vn = Arc::new(AtomicBool::new(false));
                                 thread::spawn(move || {
-                                    run_h264_ffmpeg_decoder(
-                                        stop_vn, rx_n, tx, ctx, synced_vn, tex_key_cl,
+                                    run_h264_native_decoder(
+                                        stop_vn,
+                                        queue_n_bg,
+                                        tx,
+                                        ctx,
+                                        tex_key_cl,
+                                        video_generation,
                                     );
                                 });
-                                extra_vid_streams.push((
-                                    pkt_ssrc,
+                                extra_vid_streams.push(ExtraVideoStream {
+                                    ssrc: pkt_ssrc,
                                     tex_key,
-                                    Vec::with_capacity(65536),
-                                    tx_n,
-                                    None,
-                                ));
+                                    ingress: ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
+                                    queue: queue_n,
+                                    last_rx: None,
+                                });
                                 Some(extra_vid_streams.len() - 1)
                             } else {
                                 None
@@ -2758,11 +2899,21 @@ fn run_media_loop(
                             None
                         };
                         if let Some(i) = idx {
-                            if let Some(payload) = dec_vid_payload.as_deref() {
-                                let (_, _, ref mut fbuf, ref tx_n, ref mut last_rx) =
-                                    extra_vid_streams[i];
-                                *last_rx = Some(std::time::Instant::now());
-                                depacketize_h264(payload, fbuf, tx_n);
+                            if let (Some(payload), Some(ref h)) =
+                                (dec_vid_payload.as_deref(), parsed_h.as_ref())
+                            {
+                                let stream = &mut extra_vid_streams[i];
+                                stream.last_rx = Some(std::time::Instant::now());
+                                if push_video_rtp_to_ingress(
+                                    &mut stream.ingress,
+                                    &stream.queue,
+                                    h.seq,
+                                    h.ts,
+                                    h.marker,
+                                    payload,
+                                ) {
+                                    pli_gap = true;
+                                }
                             }
                         }
                     }
@@ -2773,19 +2924,27 @@ fn run_media_loop(
         if let Some(t) = last_primary_vid_rx {
             if t.elapsed() >= Duration::from_millis(1800) {
                 last_primary_vid_rx = None;
+                primary_video_ingress.reset();
+                primary_video_queue.reset();
                 let pri_key = if slot_idx == 0 {
                     "call_remote_video".to_string()
                 } else {
                     format!("call_remote_video_{slot_idx}")
                 };
-                emit_sticker_image_failed(&gui_tx_extra, pri_key);
+                if let Some(gui) = &gui_tx_extra {
+                    gui.clear_video_frame(video_generation, &pri_key);
+                }
             }
         }
-        for (_, tex_key, _, _, last_rx) in &mut extra_vid_streams {
-            if let Some(t) = *last_rx {
+        for stream in &mut extra_vid_streams {
+            if let Some(t) = stream.last_rx {
                 if t.elapsed() >= Duration::from_millis(1800) {
-                    *last_rx = None;
-                    emit_sticker_image_failed(&gui_tx_extra, tex_key.clone());
+                    stream.last_rx = None;
+                    stream.ingress.reset();
+                    stream.queue.reset();
+                    if let Some(gui) = &gui_tx_extra {
+                        gui.clear_video_frame(video_generation, &stream.tex_key);
+                    }
                 }
             }
         }
@@ -2848,10 +3007,18 @@ fn run_media_loop(
         }
         if last_txst.elapsed() >= Duration::from_secs(5) {
             last_txst = std::time::Instant::now();
+            let (rx_buf_ms, rx_drop_ms) = output_buf
+                .lock()
+                .map(|b| (b.buffered_ms(), b.dropped_ms()))
+                .unwrap_or((0, 0));
+            let (tx_buf_ms, tx_drop_ms) = input_buf
+                .lock()
+                .map(|b| (b.buffered_ms(), b.dropped_ms()))
+                .unwrap_or((0, 0));
             crate::voip_log::line(
                 "TXST",
                 format!(
-                    "sent_ok={} would_block={} short={} err={} last_err={} max_loop_gap_ms={} pli_sent={} video_synced={}",
+                    "sent_ok={} would_block={} short={} err={} last_err={} max_loop_gap_ms={} pli_sent={} video_synced={} rx_buf_ms={rx_buf_ms} rx_drop_ms={rx_drop_ms} tx_buf_ms={tx_buf_ms} tx_drop_ms={tx_drop_ms} nack_rx={nack_rx} nack_rtx={nack_rtx} vnack_rx={video_nack_rx} vnack_rtx={video_nack_rtx} twcc_fb={twcc_fb_sent}",
                     txs.ok,
                     txs.would_block,
                     txs.short,
@@ -2872,340 +3039,63 @@ fn run_media_loop(
     drop(output_stream);
 }
 
-/// Reassemble RFC 6184 H.264 RTP payloads (Single NAL 1..23, STAP-A 24, FU-A 28) into Annex-B (`00 00 00 01`) byte stream.
-fn depacketize_rfc6184_h264(
-    payload: &[u8],
-    fu_a_buf: &mut Vec<u8>,
-    h264_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
-) {
-    if payload.is_empty() {
-        return;
-    }
-    let nal_type = payload[0] & 0x1F;
-    match nal_type {
-        1..=23 => {
-            let mut annexb = Vec::with_capacity(4 + payload.len());
-            annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            annexb.extend_from_slice(payload);
-            let _ = h264_tx.try_send(annexb);
-        }
-        24 => {
-            // STAP-A: multiple NAL units prefixed by u16 BE length
-            let mut idx = 1usize;
-            let mut annexb = Vec::new();
-            while idx + 2 <= payload.len() {
-                let sz = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
-                idx += 2;
-                if sz > 0 && idx + sz <= payload.len() {
-                    annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-                    annexb.extend_from_slice(&payload[idx..idx + sz]);
-                    idx += sz;
-                } else {
-                    break;
-                }
-            }
-            if !annexb.is_empty() {
-                let _ = h264_tx.try_send(annexb);
-            }
-        }
-        28 if payload.len() >= 2 => {
-            let fu_ind = payload[0];
-            let fu_hdr = payload[1];
-            let start_bit = (fu_hdr & 0x80) != 0;
-            let end_bit = (fu_hdr & 0x40) != 0;
-            let orig_nal_hdr = (fu_ind & 0xE0) | (fu_hdr & 0x1F);
-            if start_bit {
-                fu_a_buf.clear();
-                fu_a_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, orig_nal_hdr]);
-                fu_a_buf.extend_from_slice(&payload[2..]);
-            } else if !fu_a_buf.is_empty() {
-                fu_a_buf.extend_from_slice(&payload[2..]);
-                if end_bit {
-                    let completed = std::mem::take(fu_a_buf);
-                    let _ = h264_tx.try_send(completed);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Access Unit Delimiter NAL (`primary_pic_type=7`), written before every access unit sent to ffmpeg.
-const H264_AUD: &[u8] = &[0, 0, 0, 1, 0x09, 0xf0];
-
-/// Spawn a headless `ffmpeg` pipe to decode incoming H.264 Annex-B NAL units into `480×360` RGBA frames.
-/// Trim black letterbox/pillarbox borders added by `ffmpeg pad` so the returned RGBA buffer
-/// has the exact aspect ratio of the active video content with zero black bars.
-fn trim_black_borders(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
-    if rgba.len() < w * h * 4 || w < 16 || h < 16 {
-        return (w, h, rgba.to_vec());
-    }
-    let is_non_black = |x: usize, y: usize| -> bool {
-        let idx = (y * w + x) * 4;
-        rgba[idx] > 4 || rgba[idx + 1] > 4 || rgba[idx + 2] > 4
-    };
-    let mid_y = h / 2;
-    let y1 = h / 4;
-    let y2 = (h * 3) / 4;
-    let mut left = 0usize;
-    while left < w / 2
-        && !is_non_black(left, mid_y)
-        && !is_non_black(left, y1)
-        && !is_non_black(left, y2)
-    {
-        left += 1;
-    }
-    let mut right = w;
-    while right > w / 2
-        && !is_non_black(right - 1, mid_y)
-        && !is_non_black(right - 1, y1)
-        && !is_non_black(right - 1, y2)
-    {
-        right -= 1;
-    }
-    let mid_x = w / 2;
-    let x1 = w / 4;
-    let x2 = (w * 3) / 4;
-    let mut top = 0usize;
-    while top < h / 2
-        && !is_non_black(mid_x, top)
-        && !is_non_black(x1, top)
-        && !is_non_black(x2, top)
-    {
-        top += 1;
-    }
-    let mut bottom = h;
-    while bottom > h / 2
-        && !is_non_black(mid_x, bottom - 1)
-        && !is_non_black(x1, bottom - 1)
-        && !is_non_black(x2, bottom - 1)
-    {
-        bottom -= 1;
-    }
-    let sym_x = left.min(w.saturating_sub(right));
-    let sym_y = top.min(h.saturating_sub(bottom));
-    if sym_x < 4 && sym_y < 4 {
-        return (w, h, rgba.to_vec());
-    }
-    let cw = w.saturating_sub(sym_x * 2).max(16);
-    let ch = h.saturating_sub(sym_y * 2).max(16);
-    let mut out = Vec::with_capacity(cw * ch * 4);
-    for y in sym_y..(sym_y + ch) {
-        let row_start = (y * w + sym_x) * 4;
-        let row_end = row_start + cw * 4;
-        out.extend_from_slice(&rgba[row_start..row_end]);
-    }
-    (cw, ch, out)
-}
-
-fn run_h264_ffmpeg_decoder(
+fn run_h264_native_decoder(
     stop: Arc<AtomicBool>,
-    h264_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     gui_tx: VideoFrameTx,
-    egui_ctx: eframe::egui::Context,
-    synced: Arc<AtomicBool>,
+    _egui_ctx: eframe::egui::Context,
     tex_key: String,
+    generation: u64,
 ) {
-    use std::io::{Read, Write};
-    use std::process::{Child, Stdio};
-    use std::sync::atomic::AtomicU64;
-
-    const VID_W: usize = 640;
-    const VID_H: usize = 480;
-    const FRAME_BYTES: usize = VID_W * VID_H * 4;
-
-    fn spawn_ffmpeg_h264_child() -> Option<Child> {
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-vf",
-            "scale=640:480:force_original_aspect_ratio=decrease:flags=lanczos,pad=640:480:(ow-iw)/2:(oh-ih)/2:black",
-            "-fps_mode",
-            "passthrough",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        match cmd.spawn() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                crate::voip_log::line("VDEC", format!("ffmpeg spawn failed: {e}"));
-                None
-            }
-        }
-    }
-
-    let decoded_counter = Arc::new(AtomicU64::new(0));
+    let Ok(mut decoder) = ctdozlite_native_video_codec::VideoDecoder::new() else {
+        crate::voip_log::line("VDEC", "native OpenH264 decoder init failed");
+        return;
+    };
+    crate::voip_log::line("VDEC", "native OpenH264 decoder started");
+    let mut decoded_count = 0u64;
+    let mut err_count = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        synced.store(false, Ordering::Relaxed);
-        let Some(mut child) = spawn_ffmpeg_h264_child() else {
-            return;
+        let (reset, unit) = queue.pop(Duration::from_millis(100));
+        if reset {
+            let _ = decoder.reset();
+        }
+        let Some(au) = unit else {
+            continue;
         };
-        crate::voip_log::line("VDEC", "ffmpeg decoder started");
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            return;
-        };
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            return;
-        };
-        if let Some(mut stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                let mut buf = [0u8; 512];
-                let mut lines = 0u32;
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    lines += 1;
-                    if lines <= 20 {
+        match decoder.decode(&au) {
+            Ok(Some(frame)) => {
+                if queue.finish_frame() {
+                    decoded_count += 1;
+                    if decoded_count == 1 || decoded_count % 100 == 0 {
                         crate::voip_log::line(
                             "VDEC",
-                            format!("ffmpeg: {}", String::from_utf8_lossy(&buf[..n]).trim()),
+                            format!(
+                                "decoded native frame #{decoded_count} ({}x{})",
+                                frame.width, frame.height
+                            ),
                         );
                     }
-                }
-            });
-        }
-
-        let stop_reader = stop.clone();
-        let gui_tx_r = gui_tx.clone();
-        let egui_ctx_r = egui_ctx.clone();
-        let tex_key_r = tex_key.clone();
-        let dec_cnt_r = decoded_counter.clone();
-        let reader_handle = thread::spawn(move || {
-            let mut raw_frame = vec![0u8; FRAME_BYTES];
-            while !stop_reader.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut raw_frame).is_ok() {
-                    let total_dec = dec_cnt_r.fetch_add(1, Ordering::Relaxed) + 1;
-                    if total_dec == 1 || total_dec % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("decoded frame #{total_dec}"));
-                    }
-                    let (cw, ch, cropped) = trim_black_borders(&raw_frame, VID_W, VID_H);
-                    let color_img =
-                        eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
-                    emit_sticker_image_ready(
-                        &gui_tx_r,
-                        &egui_ctx_r,
-                        tex_key_r.clone(),
-                        color_img,
+                    let color_img = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &frame.rgba,
                     );
-                } else {
-                    break;
+                    gui_tx.send_video_frame(generation, &tex_key, color_img);
                 }
             }
-        });
-
-        let mut fed = 0u64;
-        let mut dropped = 0u64;
-        let mut last_seen_dec = decoded_counter.load(Ordering::Relaxed);
-        let mut fed_without_decode = 0u64;
-        let mut restart_decoder = false;
-
-        while !stop.load(Ordering::Relaxed) {
-            match h264_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(nal) => {
-                    if !synced.load(Ordering::Relaxed) {
-                        if au_is_sync_point(&nal) {
-                            synced.store(true, Ordering::Relaxed);
-                            last_seen_dec = decoded_counter.load(Ordering::Relaxed);
-                            fed_without_decode = 0;
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!(
-                                    "first SPS/IDR access unit after {dropped} undecodable ones ({} bytes)",
-                                    nal.len()
-                                ),
-                            );
-                        } else {
-                            dropped += 1;
-                            if dropped == 1 || dropped % 100 == 0 {
-                                crate::voip_log::line(
-                                    "VDEC",
-                                    format!(
-                                        "waiting for SPS/IDR, dropped {dropped} P access units"
-                                    ),
-                                );
-                            }
-                            continue;
-                        }
-                    }
-
-                    let cur_dec = decoded_counter.load(Ordering::Relaxed);
-                    if cur_dec > last_seen_dec {
-                        last_seen_dec = cur_dec;
-                        fed_without_decode = 0;
-                    } else {
-                        fed_without_decode += 1;
-                        if fed_without_decode >= 22 {
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting ffmpeg"),
-                            );
-                            synced.store(false, Ordering::Relaxed);
-                            restart_decoder = true;
-                            break;
-                        }
-                    }
-
-                    let norm_nal = normalize_annexb_au_4byte(&nal);
-                    // Write the normalized access unit followed by an AUD delimiter so ffmpeg's
-                    // H.264 parser knows the access unit is complete and emits the frame immediately.
-                    if stdin.write_all(&norm_nal).is_err() || stdin.write_all(H264_AUD).is_err() {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg stdin closed after {fed} access units"),
-                        );
-                        restart_decoder = true;
-                        break;
-                    }
-                    let _ = stdin.flush();
-                    fed += 1;
-                    if fed == 1 || fed % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("fed {fed} access units to ffmpeg"));
-                    }
+            Ok(None) => {}
+            Err(e) => {
+                err_count += 1;
+                if err_count <= 5 || err_count % 50 == 0 {
+                    crate::voip_log::line("VDEC", format!("native decode error #{err_count}: {e}"));
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    restart_decoder = false;
-                    break;
-                }
+                let _ = decoder.reset();
+                queue.reset();
             }
-        }
-
-        drop(stdin);
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader_handle.join();
-        if !restart_decoder || stop.load(Ordering::Relaxed) {
-            break;
         }
     }
     crate::voip_log::line(
         "VDEC",
-        format!(
-            "decoder stop, {} frames decoded",
-            decoded_counter.load(Ordering::Relaxed)
-        ),
+        format!("native decoder stop, {decoded_count} frames decoded"),
     );
 }
 

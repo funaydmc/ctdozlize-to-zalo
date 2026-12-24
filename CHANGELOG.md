@@ -3,7 +3,219 @@
 Mọi thay đổi đáng chú ý của `ctdozlite` được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
 Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes](docs/adr/0003-changelog-policy.md).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-23
+
+> **Phát hành chính thức `v0.2.0`:** Nâng cấp toàn diện lên `eframe`/`egui 0.38.1`, ra mắt hệ thống **Chủ đề (Theme Engine) & Nền tảng Plugin/Extension thuần Rust** (`plugin/theme` + `plugin/extension`), thanh định dạng văn bản RTF (`Ctrl+Shift+X`), thông báo gốc **Windows 11 WinRT Toast** + **huy hiệu Taskbar**, popup **Thông tin tài khoản**, thanh **Khôi phục (5s)** khi xóa/thu hồi tin nhắn, tìm kiếm không dấu **FTS5**, webcam native và hàng loạt bản vá ổn định & bảo mật.
+
+### Điểm nổi bật & Tính năng mới
+
+- **Hệ thống Chủ đề (Theme Plugin Engine) & Hiệu ứng theo mùa (`#327`, `3fa12f9`, `df1a8e1`):** Hỗ trợ chủ đề Giáng sinh, Tết, Trung thu kèm trang trí nền sinh động (ông già Noel, người tuyết, cây thông, hoa mai/đào, tuyết rơi — tự dừng 0% CPU khi cửa sổ ẩn hoặc tắt chuyển động), xuất plugin mẫu 1 bấm và tải chủ đề cộng đồng trực tiếp.
+- **Nền tảng Tiện ích mở rộng & Plugin thuần Rust (`1713e2a`, `5837737`, `8f35e13`):** Kiến trúc Hybrid Extension kiểu Chrome/Obsidian (Manifest v1, Kho cộng đồng cookieless, JSON-RPC sidecar host, native `egui` UI Kit, kèm 3 gói cộng đồng khởi đầu `quick-replies-vi`, `cyberpunk-neon`, `halloween-night`). Thống nhất gọn trong thư mục `plugin/` (`plugin/extension/` và `plugin/theme/`, tự động di chuyển dữ liệu cũ).
+- **Định dạng văn bản RTF (`Ctrl+Shift+X`) & ~85 mã cảm xúc Zalo cổ điển (`8760d12`, `e67d060`, `fa80687`):** Thanh công cụ 1 hàng chuẩn Zalo PC (In đậm, Nghiêng, Gạch chân, Gạch ngang, Cỡ chữ, Màu chữ, Danh sách, Thụt lề) áp dụng theo vùng bôi đen trực tiếp trong ô nhập; hỗ trợ đầy đủ bảng mã cảm xúc Zalo cổ điển (`:B`, `:D`, `:)`, `/-beer`, `/-cake`…).
+- **Thông báo gốc Windows 11 WinRT Toast (`#288`) & Huy hiệu chưa đọc trên Taskbar/Dock (`#354`):** Thông báo Windows 11 hiển thị logo `ctdozlite`, avatar tròn (kèm avatar chữ cái dự phòng), hỗ trợ **Trả lời nhanh** trực tiếp từ thông báo, khử trùng thông báo kép, nhận tin tức thì khi thu nhỏ; hiển thị số tin chưa đọc trên icon Taskbar Windows và Dock macOS.
+- **Popup Thông tin tài khoản (`#315`), Popover gọn & Thanh Khôi phục 5s (`857a93e`, `33685e2`, `57c9f96`):** Xem hồ sơ tài khoản (ảnh bìa, avatar, giới tính, ngày sinh, giới thiệu) trực tiếp từ avatar sidebar, popover tài khoản phẳng tối giản, và thanh nổi **`Khôi phục (5s)`** khi bấm *Xóa chỉ ở phía tôi* hoặc *Thu hồi tin nhắn*.
+- **Trải nghiệm tập tin & Xem trước nâng cấp (`0da5d8e`, `5ed7a0d`, `75eae4f`):** Thiết kế lại thẻ file theo Zalo Web, bấm mở ngay trong trình xem tài liệu nội bộ (nâng giới hạn lên `64 MB`), bổ sung hộp thoại *Lưu thành (Save As)* chuẩn hệ thống và tiếp tục tải file bị đứt ([PR #345](https://github.com/ctdoteam1110/ctdozlite/pull/345)).
+- **Nâng cấp `egui 0.38.1`, Tìm kiếm FTS5, Webcam Native & Độ tin cậy mạng:** Nâng cấp toàn bộ giao diện lên `eframe`/`egui 0.38.1` ([PR #340](https://github.com/ctdoteam1110/ctdozlite/pull/340), RAM khi chờ ~10,6–12,9 MB), tìm kiếm không dấu SQLite FTS5 ([PR #346](https://github.com/ctdoteam1110/ctdozlite/pull/346)), ghi delta FIFO tuần tự + delete tombstones (`20101c3`), webcam native ([PR #325](https://github.com/ctdoteam1110/ctdozlite/pull/325)), tối ưu tìm kiếm sidebar/LRU/ThinLTO ([PR #319](https://github.com/ctdoteam1110/ctdozlite/pull/319)), định tuyến proxy WebSocket ([PR #344](https://github.com/ctdoteam1110/ctdozlite/pull/344)) và phát hiện đứt kết nối WS ([PR #343](https://github.com/ctdoteam1110/ctdozlite/pull/343)).
+
+### Sửa lỗi & Bảo mật
+
+- **Sửa mất hiển thị IME Tiếng Việt trong khung soạn thảo (`#350`, `dc171fa`)** và sửa chọn/sao chép văn bản trong khung chat ([PR #319](https://github.com/ctdoteam1110/ctdozlite/pull/319)).
+- **Sửa lỗi xuất hiện ô trống sau khi bấm *"Xóa chỉ ở phía tôi"* (`#353`, `60b7cd4`)** bằng lọc `MessageKind::Delete`/bản ghi rỗng và delete tombstones SQLite.
+- **Sửa lỗi cuộc gọi đã nghe trên điện thoại bị hiện 2 thẻ *"Cuộc gọi nhỡ"* (`#355`, `60b7cd4`)** và tự thay thế thẻ cục bộ bằng thẻ chính thức từ máy chủ.
+- **Trạng thái trực tuyến & chống tự động đánh dấu đã xem (`0f9681e`, `8d6feaf`, `8481583`):** Gửi gói `KEEP_ACTIVE` (`cmd=2, subCmd=2`) + `/api/social/profile/ping` để hiển thị đúng trạng thái online trên máy đối phương; chặn tự gửi `seen` khi cửa sổ không focus hoặc chưa tương tác.
+- **Bảo mật (CodeQL & Hardening — `97984a4`, Code Scanning `#39`):** Cô lập thread MCP, kiểm soát allowlist URL tải/xem trước, giới hạn `doc_preview`, làm sạch tên file `Save As` và loại bỏ việc ghi URL/token vào thông báo lỗi khi tải xem trước (khắc phục cảnh báo `rust/cleartext-logging` `#39`).
+
+## [0.2.0-beta] - 2026-12-21
+
+> **Bản thử nghiệm (Pre-release / Beta):** Nâng cấp toàn bộ tầng giao diện từ `eframe`/`egui 0.29.1` lên **`0.38.1`** ([PR #340](https://github.com/ctdoteam1110/ctdozlite/pull/340)), bổ sung **macOS Dock unread badge** (`f7f1fe1`), nâng cấp các thư viện bảo mật (`rsa 0.10`, `rusqlite 0.44`, `windows-sys 0.101`, `ratatui 0.30` / `lru 0.18.5`) và bảo tồn nhánh `legacy/egui-0.29` cho bản `0.29`. Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.9`).
+
+### Tính năng mới & Cải tiến
+
+- **Nâng cấp `eframe` / `egui 0.38.1` ([PR #340](https://github.com/ctdoteam1110/ctdozlite/pull/340)):** Chuyển engine dựng chữ sang `harfrust` + `skrifa`, sử dụng bản sửa IME Telex không preedit có sẵn trên upstream `egui::TextEdit` (bỏ `[patch.crates-io]` `vendor/egui-winit`), chuyển sang `App::ui`, `Panel`, `egui::Popup`, `Tooltip::always_open`, `CornerRadius`, `Margin` (`i8`), `Arc<FontData>` và hoàn thiện bố cục In ảnh, Thông tin hội thoại, khung nhập liệu, bong bóng emoji đơn & popup chọn Mic/Camera cuộc gọi.
+- **macOS Dock unread badge (`f7f1fe1`):** Hiển thị trực tiếp số tin nhắn chưa đọc (`1..99`, `99+`, ẩn khi `0`) trên icon Dock macOS qua `NSApplication::dockTile().setBadgeLabel(...)` (gồm cả tin chưa đọc từ tài khoản phụ).
+- **Bảo mật & Dependency (`f473402`, `6496e72`):** Nâng cấp `rsa 0.10.0` (vá Marvin Attack), `rusqlite 0.44`, `windows-sys 0.101`, `wasmtime 51.0.2`, `ratatui 0.30.2` (`lru 0.18.5`), `tokio 1.54.2`, `cookie 0.18.4`; bật đầy đủ CodeQL, Secret Scanning, Dependabot và đạt `0 / 0 / 0` cảnh báo bảo mật.
+
+## [0.1.9] - 2026-12-21
+
+### Điểm nổi bật & Tính năng mới
+
+- **Tin nhắn thoại (Voice) native hoàn chỉnh (`#285`):** Ghi âm kèm thanh mức âm thanh trực tiếp, gửi/phát lại có thanh tiến độ & chọn tốc độ (`1x` / `1.5x` / `2x`), phân loại và phục hồi chính xác tin thoại đến từ Zalo chính thức (`f2-voice-aac-dl`).
+- **Làm mới Cài đặt, bộ chọn Nhãn dán/Emoji nổi & gợi ý `:emoji` shortcode ([PR #318](https://github.com/ctdoteam1110/ctdozlite/pull/318)):** Giao diện Cài đặt theo nhóm thẻ đồng nhất Dark/Light, popover Nhãn dán & Emoji nổi theo phong cách Zalo PC, cùng popover gợi ý mã ngắn `:emoji` (Twemoji-gated, điều hướng bàn phím mượt, đồng bộ vòng đời nháp `draft_map` và trả lời trích dẫn khi gửi tin).
+- **Sao chép ảnh bitmap/PNG ra clipboard (`#306`) & Lưới album ảnh mosaic (`#280`):** Hỗ trợ `Ctrl+C` / menu chuột phải ghi PNG + 32-bit DIB (Windows) hoặc PNG (macOS/Linux), gom lưới album ảnh kèm nút Lưu toàn bộ album, chống giật `ImageViewer` và zoom chuẩn `±25%` mỗi nấc cuộn ([PR #282](https://github.com/ctdoteam1110/ctdozlite/pull/282)).
+- **Chuyển ngôn ngữ Tiếng Việt / English bền vững (`#261`):** Lưu ngay lựa chọn ngôn ngữ vào `app_settings.json` qua các lần khởi động lại và bản địa hóa các màn hình chính.
+- **Cửa sổ không viền Win32 DWM chuẩn Windows 11 ([PR #293](https://github.com/ctdoteam1110/ctdozlite/pull/293)) & Nền tảng video cuộc gọi thuần native ([PR #320](https://github.com/ctdoteam1110/ctdozlite/pull/320), [PR #321](https://github.com/ctdoteam1110/ctdozlite/pull/321), [PR #322](https://github.com/ctdoteam1110/ctdozlite/pull/322)):** Bật bo góc hệ thống, hiệu ứng, Snap Layouts và hit-test/resize sát viền mượt trên Windows 11; tách `native-video-capture` & `native-video-ingress` làm nền tảng thu/giải mã video native không phụ thuộc tiến trình ngoài.
+
+### Sửa lỗi & Ổn định đa nền tảng
+
+- **Windows (`#301`–`#304`, `#309`, `#314`):** Giữ đủ tên/nội dung/avatar trên thông báo góc khi thu xuống khay hệ thống, sửa ngược trạng thái mic đối phương trong cuộc gọi, khử nháy khung đen Windows 11, đồng bộ trạng thái đã đọc `seenv2` thời gian thực, sửa cắt mép thẻ OA & khung nhập liệu, sửa tên người gửi nhóm, bổ sung chẩn đoán thiếu OpenGL 2.0+ / Win32 SEH và nâng stack Windows lên `8 MB`.
+- **Linux Wayland / X11 / GNOME ([PR #311](https://github.com/ctdoteam1110/ctdozlite/pull/311), [PR #312](https://github.com/ctdoteam1110/ctdozlite/pull/312), [PR #313](https://github.com/ctdoteam1110/ctdozlite/pull/313), [PR #316](https://github.com/ctdoteam1110/ctdozlite/pull/316), [PR #317](https://github.com/ctdoteam1110/ctdozlite/pull/317), [PR #323](https://github.com/ctdoteam1110/ctdozlite/pull/323), [PR #324](https://github.com/ctdoteam1110/ctdozlite/pull/324)):** Theme "Hệ thống" theo đúng cài đặt OS/GNOME, gom nhóm thông báo D-Bus kèm avatar cache, mở lại cửa sổ từ system tray (`xdg_activation_v1`), gửi Wayland `app_id` khớp `ctdozlite.desktop` (`R13`), tắt EGL swap-wait tránh treo khi thoát + dọn socket `single_instance`, và thoát sạch `_exit(1)` khi mất kết nối X11.
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@thetommylong](https://github.com/thetommylong) ([PR #318](https://github.com/ctdoteam1110/ctdozlite/pull/318)), [@khonloi](https://github.com/khonloi) ([PR #293](https://github.com/ctdoteam1110/ctdozlite/pull/293)), [@bangpham9706](https://github.com/bangpham9706) ([PR #311](https://github.com/ctdoteam1110/ctdozlite/pull/311), [PR #312](https://github.com/ctdoteam1110/ctdozlite/pull/312), [PR #313](https://github.com/ctdoteam1110/ctdozlite/pull/313), [PR #316](https://github.com/ctdoteam1110/ctdozlite/pull/316)), [@hotamago](https://github.com/hotamago) ([PR #317](https://github.com/ctdoteam1110/ctdozlite/pull/317), [PR #323](https://github.com/ctdoteam1110/ctdozlite/pull/323)), [@ziq3](https://github.com/ziq3) ([PR #324](https://github.com/ctdoteam1110/ctdozlite/pull/324)), [@Leoaxo098](https://github.com/Leoaxo098) ([PR #320](https://github.com/ctdoteam1110/ctdozlite/pull/320), [PR #321](https://github.com/ctdoteam1110/ctdozlite/pull/321), [PR #322](https://github.com/ctdoteam1110/ctdozlite/pull/322)), [@teexiii](https://github.com/teexiii) ([PR #282](https://github.com/ctdoteam1110/ctdozlite/pull/282)) cùng các bạn [@thanhlouis](https://github.com/thanhlouis) (`#306`), [@Lexus101987](https://github.com/Lexus101987) (`#261`), [@tunkyothedev](https://github.com/tunkyothedev) (`#309`, `#310`) và [@atoneusmax](https://github.com/atoneusmax) (`#314`) đã đóng góp mã nguồn, kiểm thử và báo lỗi cho bản phát hành `v0.1.9`.
+
+## [0.1.9-beta.4] - 2026-12-21
+
+> **Bản thử nghiệm (Pre-release / Beta 4):** Bổ sung gợi ý `:emoji` shortcode trong khung soạn tin & đồng bộ vòng đời nháp/trả lời ([PR #318](https://github.com/ctdoteam1110/ctdozlite/pull/318)), nâng cấp cửa sổ không viền Win32 DWM trên Windows 11 ([PR #293](https://github.com/ctdoteam1110/ctdozlite/pull/293)), loạt cải tiến tương thích desktop Linux (theme "Hệ thống" `#311`, gom nhóm thông báo D-Bus `#312`, Wayland `app_id` `#317`, thoát sạch khi mất X11 `#323`, tắt EGL swap-wait tránh treo khi thoát trên Wayland `#324`) và nền tảng tách module thu/giải mã video native (`#320`, `#321`, `#322`). Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.8`).
+
+### Tính năng mới & Cải tiến
+
+- **Gợi ý `:emoji` shortcode trong khung soạn tin & đồng bộ nháp/trả lời ([PR #318](https://github.com/ctdoteam1110/ctdozlite/pull/318)):** Bổ sung popover gợi ý mã ngắn `:emoji` (lọc theo bộ Twemoji hiển thị được, hỗ trợ phím mũi tên/Tab/Enter/Escape không làm mất tiêu điểm hay hủy nháp) cùng các bản vá giữ đồng bộ trạng thái bản nháp (`draft_map`) và trả lời trích dẫn khi gửi tin.
+- **Cửa sổ không viền Win32 DWM chuẩn Windows 11 ([PR #293](https://github.com/ctdoteam1110/ctdozlite/pull/293)):** Bật bo góc hệ thống, hiệu ứng thu nhỏ/phóng to/đóng, Snap Layouts và xử lý hit-test/resize sát viền mượt mà kèm bộ test hồi quy GUI.
+- **Nền tảng thu & giải mã video cuộc gọi thuần native ([PR #320](https://github.com/ctdoteam1110/ctdozlite/pull/320), [PR #321](https://github.com/ctdoteam1110/ctdozlite/pull/321), [PR #322](https://github.com/ctdoteam1110/ctdozlite/pull/322)):** Tách crate `native-video-capture` (`nokhwa`/V4L2), bổ sung hàng đợi fanout giới hạn (`native-video-ingress`) và giải mã video nhận trực tiếp không phụ thuộc tiến trình ngoài.
+
+### Sửa lỗi
+
+- **Chế độ giao diện "Hệ thống" không còn luôn mặc định Tối trên Linux ([PR #311](https://github.com/ctdoteam1110/ctdozlite/pull/311))** (`src/os_theme.rs`, `src/gui.rs`, `src/main.rs`): khi winit không báo theme cho cửa sổ (X11 trả `None`, Wayland chỉ phản chiếu theme do ứng dụng yêu cầu và không phát sự kiện `ThemeChanged`), "Hệ thống" giờ đọc tuỳ chọn màu theo đúng thứ tự ưu tiên của mã nguồn: biến `GTK_THEME` (khi được đặt), rồi `org.gnome.desktop.interface color-scheme`, dự phòng `gtk-theme`. Ngoài GNOME chỉ `GTK_THEME` được tin dùng vì schema GNOME có thể tồn tại mà không phản ánh theme đang dùng. Trên GNOME, giao diện theo đúng cài đặt Sáng/Tối và tự cập nhật khi đổi; vòng theo dõi chỉ chạy khi đang ở chế độ "Hệ thống", nên "Sáng" / "Tối" vẫn ép buộc như trước mà không gọi `gsettings` mỗi giây.
+- **Thông báo trên Linux gom đúng một nhóm theo ứng dụng ([PR #312](https://github.com/ctdoteam1110/ctdozlite/pull/312))** (`src/os_notify.rs`, `src/updater.rs`, `src/main.rs`): trước đây mỗi thông báo mở một tiến trình `notify-send` riêng nên GNOME coi mỗi thông báo là một nhóm và không hiển thị biểu tượng ứng dụng. Ứng dụng nay tự gửi `org.freedesktop.Notifications.Notify` qua D-Bus, nên thông báo chat lẫn thông báo cập nhật đều nằm chung một thẻ `ctdozlite` kèm biểu tượng và avatar đã cache. Khi không kết nối được phiên D-Bus, `notify-send` vẫn được dùng làm phương án dự phòng. Kèm sửa giải mã UTF-8 subprocess trong `scripts/check_invariants.py` (`R5`, `R13`) trên Windows.
+- **Gửi `app_id` trên Linux Wayland để dock nhận đúng `ctdozlite.desktop` ([PR #317](https://github.com/ctdoteam1110/ctdozlite/pull/317)):** Bật feature `wayland` và `x11` cho `eframe` kèm quy tắc bất biến `R13` trong `scripts/check_invariants.py` và bộ kiểm thử `tests/check_invariants_rules.py`.
+- **Tắt EGL swap-wait trên Linux Wayland để tránh treo khi đóng ứng dụng ([PR #324](https://github.com/ctdoteam1110/ctdozlite/pull/324)):** Đồng thời dọn socket `single_instance` trong `on_exit` khi thoát.
+- **Thoát tiến trình thay vì treo vô hạn khi mất kết nối X11 trên Linux ([PR #323](https://github.com/ctdoteam1110/ctdozlite/pull/323)):** Cài đặt `XSetIOErrorHandler` (`src/x11_io_error.rs`) gọi `_exit(1)` khi máy chủ X ngắt kết nối.
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@thetommylong](https://github.com/thetommylong) ([PR #318](https://github.com/ctdoteam1110/ctdozlite/pull/318)), [@khonloi](https://github.com/khonloi) ([PR #293](https://github.com/ctdoteam1110/ctdozlite/pull/293)), [@bangpham9706](https://github.com/bangpham9706) ([PR #311](https://github.com/ctdoteam1110/ctdozlite/pull/311), [PR #312](https://github.com/ctdoteam1110/ctdozlite/pull/312)), [@hotamago](https://github.com/hotamago) ([PR #317](https://github.com/ctdoteam1110/ctdozlite/pull/317), [PR #323](https://github.com/ctdoteam1110/ctdozlite/pull/323)), [@ziq3](https://github.com/ziq3) ([PR #324](https://github.com/ctdoteam1110/ctdozlite/pull/324)) và [@Leoaxo098](https://github.com/Leoaxo098) ([PR #320](https://github.com/ctdoteam1110/ctdozlite/pull/320), [PR #321](https://github.com/ctdoteam1110/ctdozlite/pull/321), [PR #322](https://github.com/ctdoteam1110/ctdozlite/pull/322)) đã đóng góp mã nguồn và kiểm thử cho bản thử nghiệm `v0.1.9-beta.4`.
+
+## [0.1.9-beta.3] - 2026-12-18
+
+> **Bản thử nghiệm (Pre-release / Beta 3):** Bổ sung sao chép ảnh bitmap/PNG ra clipboard (`#306`), lưới album ảnh + lưu tất cả + chống giật `ImageViewer` (`#280`), hiện avatar cache trên thông báo desktop Linux (`#313`), chuyển đổi ngôn ngữ Tiếng Việt / English bền vững (`#261`), sửa căn lề thẻ OA (`#309`), sửa hiển thị tên người gửi nhóm, chẩn đoán OpenGL/Win32 SEH (`#314`), hardening đồng bộ và sửa mở lại cửa sổ từ system tray Linux (`#316`). Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.8`).
+
+### Tính năng mới & Cải tiến
+
+- **Sao chép dữ liệu hình ảnh trực tiếp vào clipboard (`#306`):** Hỗ trợ mục **"Sao chép hình ảnh"** trong menu chuột phải, phím tắt **`Ctrl+C`** trong `ImageViewer`, tách rõ nút **"Sao chép ảnh"** và **"Sao chép link"**, đồng thời giải mã off-UI-thread để ghi cả **PNG** lẫn **32-bit DIB** trên Windows và **PNG** trên macOS/Linux.
+- **Lưới album ảnh (Photo Album Mosaic) & chống giật `ImageViewer` (`#280`):** Gom nhóm ảnh album gọn đẹp kèm nút **Lưu toàn bộ album** vào thư mục con theo tên hội thoại & thời gian tải, cuộn nhảy chính xác tới từng ảnh trong album khi bấm trích dẫn và bảo vệ texture đang xem khỏi bị LRU đẩy sớm.
+- **Hiện avatar đã cache trên thông báo desktop Linux ([PR #313](https://github.com/ctdoteam1110/ctdozlite/pull/313)):** Gắn đường dẫn tuyệt đối tệp avatar đã cache cho thông báo tin nhắn mới và phản hồi cảm xúc.
+- **Biểu tượng ứng dụng & badge chưa đọc vector SVG:** Render sắc nét biểu tượng ứng dụng và khay hệ thống từ nguồn SVG đa kích thước.
+
+### Sửa lỗi
+
+- **Chuyển ngôn ngữ hiển thị Tiếng Việt / English (`#261`):** Lưu ngay lựa chọn ngôn ngữ vào `app_settings.json` qua các lần khởi động lại và bản địa hóa trực tiếp Cài đặt, thanh điều hướng, tìm kiếm/bộ lọc hội thoại, menu hồ sơ, popover đồng bộ và khung soạn tin.
+- **Sửa thẻ OA & bong bóng tin nhắn bị lệch/cắt mép trái (`#309`):** Khóa chặt chiều rộng `render_clamped_centered_banner` và giữ tỷ lệ sàn responsive ở `render_chat_bubble` trên khung chat hẹp.
+- **Hiển thị đúng tên người gửi trong nhóm:** Ngăn hiển thị chuỗi global ID thô ở danh sách hội thoại/trích dẫn và tự sửa các bản ghi DB cũ bị nhiễm global ID.
+- **Chẩn đoán lỗi khởi chạy GUI & hardening đồng bộ (`#314`):** Bổ sung hộp thoại hướng dẫn tiếng Việt cho lỗi thiếu OpenGL 2.0+ (driver GPU / Mesa3D / `--tui`) trên Windows, ghi nhận mã lỗi Win32 SEH vào `crash.log`, tăng kích thước stack Windows lên `8 MB` và gia cố luồng đồng bộ lịch sử.
+- **Mở lại / đưa cửa sổ lên từ system tray trên Linux X11 & Wayland ([PR #316](https://github.com/ctdoteam1110/ctdozlite/pull/316)):** Sử dụng `xdg_activation_v1` kèm token từ `ksni` để đưa cửa sổ lên trước trên Wayland/X11 (liên quan `#310`).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@bangpham9706](https://github.com/bangpham9706) ([PR #313](https://github.com/ctdoteam1110/ctdozlite/pull/313), [PR #316](https://github.com/ctdoteam1110/ctdozlite/pull/316)) cùng các bạn [@thanhlouis](https://github.com/thanhlouis) (`#306`), [@Lexus101987](https://github.com/Lexus101987) (`#261`), [@tunkyothedev](https://github.com/tunkyothedev) (`#309`, `#310`) và [@atoneusmax](https://github.com/atoneusmax) (`#314`) đã đóng góp & báo lỗi.
+
+## [0.1.9-beta.2] - 2026-12-16
+
+> **Bản thử nghiệm (Pre-release / Beta 2):** Bổ sung tính năng tin nhắn thoại native hoàn chỉnh (`#285`), khắc phục loạt lỗi Windows (`#301`–`#304`), sửa cuộn zoom ảnh (`#282`) và tiếp nối giao diện Cài đặt / Nhãn dán nổi từ `v0.1.9-beta`. Bản này **không tự động nhắc cập nhật** cho người dùng kênh ổn định (`0.1.8`).
+
+### Tính năng mới & Cải tiến
+
+- **Tin nhắn thoại (Voice) native hoàn chỉnh (`#285`):** Hỗ trợ ghi âm kèm thanh mức âm thanh trực tiếp, gửi tin nhắn thoại ngay trong khung chat, phát lại có thanh tiến độ + chọn tốc độ (`1x` / `1.5x` / `2x`), đồng thời phân loại và phục hồi chính xác tin nhắn thoại đến từ Zalo chính thức (`f2-voice-aac-dl`, không còn hiển thị nhầm `"Video"` kèm đường dẫn thô).
+- **Zoom trình xem ảnh chuẩn `±25%` mỗi nấc cuộn (`#282`):** Đọc thuần `raw_scroll_delta.y` kèm bộ tích lũy mượt cho trackpad (reset phần dư khi chạm biên `25%`–`800%`), khớp chính xác với nút `+/-` trên thanh công cụ.
+- **Ghi danh cộng đồng (`124+` thành viên):** Cập nhật Bảng vàng Contributors ([contributors.html](https://ctdozlite.ctdo.net/contributors.html)) và README đa ngôn ngữ.
+
+### Sửa lỗi
+
+- **Thông báo góc khi thu xuống khay hệ thống Windows (`#301`):** Giữ nguyên tên người gửi, nội dung tin nhắn và ảnh đại diện trên popup thông báo góc khi cửa sổ chính thu gọn về system tray (vẫn tuân thủ chế độ ẩn nội dung khi khóa ứng dụng).
+- **Trạng thái mic người gọi trong cuộc gọi (`#302`):** Khắc phục lỗi hiển thị ngược giữa trạng thái bật và tắt mic của đối phương.
+- **Khử nháy khung đen / viền trắng trên Windows 11 (`#303`):** Chặn `WM_ERASEBKGND` / `WM_NCACTIVATE` trong `win32_frameless` và đồng bộ `clear_color` theo giao diện hiện tại.
+- **Đồng bộ trạng thái đã đọc theo thời gian thực (`#304`):** Xử lý đúng sự kiện `502`/`522`/`504`/`524` và payload `seenv2` để tự động xóa chấm chưa đọc ngay khi người dùng đọc tin trên Zalo chính thức.
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@teexiii](https://github.com/teexiii) ([PR #282](https://github.com/ctdoteam1110/ctdozlite/pull/282)) cùng cộng đồng báo lỗi & kiểm thử cho các issue `#285`, `#301`, `#302`, `#303`, `#304`.
+
+## [0.1.9-beta] - 2026-12-15
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta để trải nghiệm sớm giao diện Cài đặt mới, bộ chọn Nhãn dán/Emoji nổi và sửa bố cục khung chat. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.8`).
+
+### Điểm nhấn giao diện & trải nghiệm (UI / UX)
+
+- **Làm mới giao diện Cài đặt** (`src/gui/modals.rs`, `src/gui/app_lock_ui.rs`, `src/gui/theme.rs`): Bố cục nhóm thẻ (grouped cards) đồng nhất Dark/Light Mode, thanh kéo tùy chỉnh gọn gàng (`settings_slider_row`), công tắc gạt & đường phân tách rõ ràng, cùng tối ưu bố cục Khóa PIN 4 số trong Cài đặt.
+- **Bộ chọn Nhãn dán & Emoji nổi theo phong cách Zalo PC** (`src/gui/stickers.rs`, `src/gui.rs`, `src/gui/workspace.rs`): Chuyển từ ngăn kéo cố định sang popover nổi (`egui::Area`) với thanh đầu 1 hàng (`Sticker` / `Emoji` / `Kho`), tìm kiếm nhãn dán tích hợp, lưới 4/6 cột giữ tỉ lệ khung hình có chế độ mở rộng, tab Emoji Twemoji theo danh mục, thanh dock thumbnail bộ nhãn dán có nút `<`/`>`/`+`, và thanh gợi ý sticker theo ngữ cảnh (`Gợi ý`) tinh gọn.
+
+### Sửa lỗi
+
+- **Sửa triệt để lỗi cắt mép phải & sát mép dưới khung nhập liệu** (`src/gui/workspace.rs`): Cách ly vùng cuộn tin nhắn (`chat_scroll_host`) để tin nhắn rộng không làm phình `ui.available_width()` của `CentralPanel`, chuẩn hóa ngân sách bề rộng (`compute_composer_layout`) & chiều cao cơ sở (`COMPOSER_BASE_HEIGHT = 118.0`), cho phép thanh công cụ Row 1 tự xuống dòng trên cửa sổ hẹp (`horizontal_wrapped`) và bổ sung unit test hồi quy (`composer_layout_tests`, `sticker_popover_layout_tests`).
+
+## [0.1.8] - 2026-12-15
+
+### Điểm nổi bật & Tính năng mới
+
+- **Nâng cấp toàn diện gọi thoại & gọi video (Call / Video Call):** Giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p, tự khôi phục IDR đầu tiên), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp với `OutboundVideoQueue` FIFO trong từng GOP, bổ sung Audio RTCP `SR + SDES`, TWCC feedback, Audio/Video NACK retransmission, Opus in-band FEC, sửa trễ âm thanh TX/RX và ẩn nhật ký `[call]` / `call_trace.log` ở Production Mode.
+- **In ảnh trực tiếp ngay trong ứng dụng (`#277`):** Cửa sổ in ảnh native chuyên biệt hỗ trợ xem trước trực tiếp (WYSIWYG), xoay/lật, ước tính DPI, 8 khổ giấy, lưới `1`/`2`/`4`/`9` ảnh, 3 chế độ màu (gồm chế độ Tài liệu làm trắng nền), xuất PNG và gửi lệnh trực tiếp qua Win32 GDI (Windows) / CUPS `lp` (macOS & Linux).
+
+### Sửa lỗi & Ổn định sau bản beta
+
+- **Hợp nhất chuẩn mã nhóm (`group_wire_id`):** Tự động chuẩn hóa định danh nhóm và di chuyển các bản ghi trùng tiền tố `g<gid>` ([PR #296](https://github.com/ctdoteam1110/ctdozlite/pull/296) bởi `@cypherdo37`, xử lý `#287`).
+- **Phục hồi WebSocket Sync V2 & chống lặp lỗi `502`:** Khôi phục luồng kết nối Sync V2 sau ngắt mạng và loại bỏ thông báo lỗi `502` lặp lại ([PR #295](https://github.com/ctdoteam1110/ctdozlite/pull/295) bởi `@cuongdm75`).
+- **Khôi phục lịch sử nhóm sau khởi động lại:** Hiển thị đầy đủ lịch sử tin nhắn nhóm đã lưu sau khi đóng/mở lại ứng dụng ([PR #264](https://github.com/ctdoteam1110/ctdozlite/pull/264) bởi `@ziq3`).
+- **Giữ yên vị trí cuộn khung chat:** Không bị nhảy vị trí đọc khi gộp thêm tin nhắn mới hoặc tải thêm lịch sử cũ ([PR #270](https://github.com/ctdoteam1110/ctdozlite/pull/270) bởi `@ziq3`).
+- **Giữ nguyên ngắt dòng trong tin nhắn văn bản thuần:** Hiển thị đúng các dòng xuống hàng trong bong bóng chat ([PR #292](https://github.com/ctdoteam1110/ctdozlite/pull/292) bởi `@teexiii`, xử lý `#291`).
+- **Chọn thư mục trong Cài đặt không đơ giao diện:** Chuyển hộp thoại chọn thư mục lưu trữ/tải về ra luồng nền ([PR #283](https://github.com/ctdoteam1110/ctdozlite/pull/283) bởi `@thanhtrieunguyen`).
+- **Đồng bộ album, bảo mật URL & kiểm chứng hệ thống:** Bảo toàn `media_group`/`media_size` khi đồng bộ album, failover máy chủ QR + che `computer_name` trong `redact_url`, sửa đọc body HTTP phân mảnh ở REST/MCP server, mở rộng bộ kiểm tra invariants `R9`–`R12` và bổ sung kiểm thử rollback cho trình tự cập nhật ([PR #294](https://github.com/ctdoteam1110/ctdozlite/pull/294), [PR #297](https://github.com/ctdoteam1110/ctdozlite/pull/297), [PR #300](https://github.com/ctdoteam1110/ctdozlite/pull/300)).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@cypherdo37](https://github.com/cypherdo37) ([PR #294](https://github.com/ctdoteam1110/ctdozlite/pull/294), [PR #296](https://github.com/ctdoteam1110/ctdozlite/pull/296), [PR #297](https://github.com/ctdoteam1110/ctdozlite/pull/297), [PR #300](https://github.com/ctdoteam1110/ctdozlite/pull/300)), [@cuongdm75](https://github.com/cuongdm75) ([PR #295](https://github.com/ctdoteam1110/ctdozlite/pull/295)), [@ziq3](https://github.com/ziq3) ([PR #264](https://github.com/ctdoteam1110/ctdozlite/pull/264), [PR #270](https://github.com/ctdoteam1110/ctdozlite/pull/270)), [@teexiii](https://github.com/teexiii) ([PR #292](https://github.com/ctdoteam1110/ctdozlite/pull/292)) và [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) ([PR #283](https://github.com/ctdoteam1110/ctdozlite/pull/283)) đã đóng góp mã nguồn và kiểm thử cho bản phát hành `v0.1.8`.
+
+## [0.1.8-beta] - 2026-12-12
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta hoặc muốn trải nghiệm sớm đợt nâng cấp lớn phần gọi thoại/gọi video. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.7`).
+
+### Điểm nhấn quan trọng — Cải thiện rất lớn phần gọi thoại & gọi video (Call / Video Call)
+
+- **Giải mã video nhận & Local Preview bằng OpenH264 native** (`crates/native-video-codec`, `crates/native-video-ingress`, `src/media.rs`): Loại bỏ tiến trình phụ `ffmpeg` cho chiều nhận và khung PIP xem trước nội bộ; giải mã trực tiếp ở độ phân giải gốc phía gửi (hỗ trợ video dọc portrait lên tới 1080p và đầy đủ hệ màu mobile BT.601/BT.709 full/limited) kèm tự khôi phục ngay gói IDR đầu tiên khi mất gói mạng.
+- **Tối ưu triệt để độ mượt, tốc độ phản hồi & chất lượng hình ảnh chiều gửi PC → Điện thoại** (`src/media.rs`): Bổ sung `OutboundVideoQueue` bảo toàn thứ tự P-frame strict FIFO trong từng GOP (chỉ nhảy tới IDR mới hơn khi có backlog, triệt tiêu lỗi rớt P-frame giữa GOP từng gây bão `PSFB/PLI`), gửi frame webcam ngay lập tức không bị mốc 41ms kìm, bật cờ độ trễ thấp cho FFmpeg (`-fflags nobuffer -flags low_delay -flush_packets 1`), nâng cấu hình webcam từ `320×240 @ 15fps` lên `640×480 @ 24fps` (`-preset veryfast -tune zerolatency`, `750k / maxrate 950k / bufsize 380k`, `keyint=24`), hạ `RTP_MAX_PAYLOAD = 1140` và nâng `VIDEO_REMB_BITRATE_BPS` lên `2.5 Mbps`.
+- **Ổn định đường truyền âm thanh, hết trễ tiếng & hết cảnh báo "Đường truyền không ổn định"** (`src/media.rs`): Bổ sung Audio RTCP `SR + SDES` mỗi 1 giây, tính interarrival jitter theo chuẩn RFC 3550, gắn RTP TWCC header extension (ID 5) + gửi phản hồi `TWCC feedback` mỗi 200ms, bật Opus in-band FEC (`24 kbps`, `10%` loss), sửa triệt để trễ âm thanh TX/RX và triển khai bộ đệm phát lại **NACK retransmission** cho cả kênh **Audio** (`128` gói) lẫn **Video** (`256` gói, `outer=0x0f`).
+- **Giao diện cuộc gọi & Bảo mật log ở Production Mode** (`src/gui/modals.rs`, `src/gui.rs`, `src/call.rs`): Tinh chỉnh bố cục thanh trên / cột nút cuộc gọi đến / panel dưới của cửa sổ cuộc gọi và ẩn hoàn toàn nhật ký `[call]` / `call_trace.log` khi chạy Production Mode (chỉ bật khi chạy `--dev` hoặc đặt `ZALO_CALL_TRACE=1`).
+
+### Sửa lỗi & Cải tiến khác
+
+- **In ảnh trực tiếp ngay trong ứng dụng (`#277`)** (`src/image_print.rs`, `src/gui/modals.rs`, `src/gui/worker.rs`, `src/gui/messages.rs`, `src/gui.rs`): Bổ sung cửa sổ in ảnh native riêng biệt (`zalo_dedicated_image_print_window`) mở từ nút `In` / `Ctrl+P` trong trình xem ảnh hoặc menu chuột phải trên ảnh chat, album ảnh, tệp ảnh và thẻ ảnh. Hỗ trợ xem trước trực tiếp (WYSIWYG), xoay/lật ảnh, ước tính độ phân giải in thực tế (`DPI`), hiển thị trạng thái máy in (mặc định / ngoại tuyến), 8 khổ giấy (`A4`, `A5`, `A6`, `A3`, `B5`, `Letter`, `10×15`, `13×18`), hướng giấy (`Tự động` / `Dọc` / `Ngang`), 3 chế độ màu (`In màu`, `Đen trắng`, `Tài liệu` tự làm trắng nền giấy & rõ nét chữ), xếp nhiều ảnh trên trang (`1` / `2` / `4` / `9` ảnh), `Vừa khung` / `Phủ kín`, 4 mức lề (`0` / `5` / `10` / `15` mm), thu phóng `25%–200%`, vị trí căn trang, chất lượng in (`Nháp` / `Tiêu chuẩn` / `Cao`), kẻ viền cắt ảnh, xuất trang in PNG (`Lưu PNG`) và gửi lệnh trực tiếp qua Win32 GDI (Windows) / CUPS `lp` (macOS & Linux).
+- **Đồng bộ lịch sử & Album ảnh** (`src/sync_proto.rs`, `src/chat.rs`, `src/store.rs`, `src/gui/workspace.rs`, `src/gui/modals.rs`): Bảo toàn `media_group` và `media_size` khi giải mã Sync V2 / gộp hội thoại, chống ghép nhầm các tin nhắn ảnh/media khác `msg_id` khi hydrate SQLite, và bổ sung popover/tooltip Trung tâm đồng bộ trực tiếp trên thanh bên.
+- **Đăng nhập QR & che thông tin nhạy cảm** (`src/qr.rs`, `src/session.rs`): Bổ sung failover qua các máy chủ đăng nhập và retry khi lỗi mạng tạm thời kèm thông báo tiếng Việt rõ ràng; che thêm tham số `computer_name` trong `redact_url`.
+- **Local REST/MCP HTTP Server & An toàn GUI** (`src/api_mcp.rs`, `src/gui/poll_card.rs`): Sửa lỗi mất body JSON khi TCP gửi phân mảnh header/body trong `read_http_request` (đọc đủ `Content-Length`, giới hạn `64 KiB`, trả `400`/`413`) và loại bỏ `.expect()` / siết `.clamp()` an toàn trong `poll_card.rs`.
+
+## [0.1.7] - 2026-12-12
+
+### Điểm nổi bật & Tính năng mới
+
+- **Đồng bộ lịch sử điện thoại Pure-Rust Phone Sync V2** ([PR #274](https://github.com/ctdoteam1110/ctdozlite/pull/274) bởi `@Keinamvy`): Triển khai trọn vẹn bộ mã hóa (`src/sync_v2_crypto.rs`), giải mã protobuf/chuẩn hóa (`src/sync_proto.rs`), máy trạng thái phiên (`src/sync_state.rs`) và gia cố Sync V1 hoàn toàn bằng Rust — không còn yêu cầu Wasmtime mặc định.
+- **Trình xem trước tệp đa định dạng thuần Rust ngay trong app** (40+ định dạng): rasterize PDF trực tiếp bằng `hayro` (không cần PowerShell/WinRT), SVG/SVGZ bằng `resvg`, slide/Word trực quan (LibreOffice → `hayro` + fallback thumbnail OOXML), xem cây thư mục tệp nén (`.zip`, `.tar`, `.tgz`, `.tzst`, `.gz`, `.zst`) và xem mã nguồn/JSON/YAML/log có đánh số dòng & tô màu cú pháp.
+- **Thẻ OA giàu nội dung (`ZInstant`) & đồng bộ Business Box:** Cải thiện hiển thị ảnh bìa, thẻ hành động OA và hiển thị đầy đủ các Official Account trong danh sách hội thoại.
+- **Đồng bộ tắt thông báo hai chiều** theo chuẩn Zalo PC ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269) bởi `@thanhtrieunguyen`) và **lưu toàn bộ tệp tải về đúng thư mục `download_dir` đã cấu hình** ([PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275) bởi `@thanhtrieunguyen`).
+- **Làm mờ mã QR hết hạn & kênh cập nhật Beta tự chọn:** Làm mờ mã QR khi hết hạn để tránh quét nhầm trên màn hình đăng nhập; hỗ trợ bật/tắt nhận bản thử nghiệm (`receive_beta_updates`) trong Cài đặt.
+
+### Bảo mật & Cô lập dữ liệu đa tài khoản
+
+- **Mã hoá phiên đăng nhập cục bộ (`session_vault`):** Bảo vệ thông tin phiên bằng DPAPI trên Windows và khóa theo máy/người dùng trên macOS/Linux thay vì lưu JSON thuần.
+- **SQLite schema v8 + JSON tóm tắt & cô lập đa tài khoản:** Thêm bảng `storage_meta` khóa chủ sở hữu theo UIN (`ensure_storage_owner`), cột `cli_msg_id` cùng bước tự chữa bản ghi trùng và lỗi `sender_id`/`sender_name`, chuyển `accounts/<uin>_threads.json` sang dạng tóm tắt (`messages: []`), gắn `(account, epoch)` cho toàn bộ GUI/worker events, tuần tự hóa ghi nền FIFO và tách cấu hình ghim/tắt thông báo/ẩn/nhãn/thư mục hội thoại theo từng tài khoản.
+
+### Sửa lỗi & Tối ưu RAM / CPU / Đa nền tảng
+
+- **Sửa dán ảnh clipboard trên macOS** ([PR #273](https://github.com/ctdoteam1110/ctdozlite/pull/273) bởi `@NguyenThoaizippro`): Hỗ trợ phím tắt `Cmd+V` (`modifiers.command || modifiers.ctrl || modifiers.mac_cmd`) và trích xuất ảnh từ `NSImage` / `NSBitmapImageRep` pasteboard (ảnh chụp màn hình, TIFF, JPEG → PNG) qua AppKit JXA kèm unit test hồi quy.
+- **Giảm RAM hoạt động xuống ~97 MB Working Set** (`< 100 MB`, tiết kiệm >94% so với Electron) nhờ nén nội dung lạnh bằng Zstd level 9 (`src/mem_compact.rs`), siết ngân sách `texture_lru` (`24 MB` active / `4 MB` tray), tự động dọn `cache/` giới hạn `64 MB`, siết `PRAGMA cache_size = -2000` và gọi OS working-set trim.
+- Sửa bố cục danh sách tài khoản đã lưu trên màn hình đăng nhập, thẻ cuộc gọi, nhãn `Bạn bè`, thông báo Toast góc trên-phải và dọn gọn kho mã nguồn (`web-bundle/`, gom `re-notes/` vào `docs/re-notes/`).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@Keinamvy](https://github.com/Keinamvy) ([PR #274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) ([PR #273](https://github.com/ctdoteam1110/ctdozlite/pull/273)) và [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275)) đã đóng góp mã nguồn và kiểm thử cho bản phát hành `v0.1.7`.
+
+## [0.1.7-beta] - 2026-12-11
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng muốn trải nghiệm sớm các tối ưu RAM, bảo mật và trình xem trước tài liệu mới. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.6`).
+
+### Bảo mật
+
+- Mã hoá lưu trữ phiên đăng nhập cục bộ bằng `session_vault` (DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) thay vì lưu JSON thuần dễ bị đánh cắp.
+
+### Tối ưu RAM, CPU & Ổ cứng
+
+- Giảm RAM hoạt động xuống **< 150 MB** (thực tế ~97 MB Working Set) nhờ nén trang xem trước bằng PNG trong `BoundedCache`, chỉ nạp texture GPU khi mở modal và xả ngay khi đóng, siết ngân sách `texture_lru` (`24 MB` active / `4 MB` tray), xả module JIT `wasmtime` khi nhàn rỗi, siết `PRAGMA cache_size = -2000`, tự động dọn ổ đĩa `cache/` giới hạn `64 MB` theo LRU và gọi OS working-set trim (`SetProcessWorkingSetSize` / `malloc_trim`).
+- Nén nội dung lạnh bằng Zstd level 9 kèm từ điển giao thức Zalo (`src/mem_compact.rs`).
+
+### Tính năng mới & Giao diện
+
+- **Trình xem trước tệp đa định dạng thuần Rust ngay trong app** (40+ định dạng): rasterize PDF trực tiếp bằng `hayro` (không cần PowerShell/WinRT), SVG/SVGZ bằng `resvg`, slide/Word trực quan (LibreOffice → `hayro` + fallback thumbnail OOXML), xem cây thư mục tệp nén (`.zip`, `.tar`, `.tgz`, `.tzst`, `.gz`, `.zst`), xem mã nguồn/JSON/YAML/log có đánh số dòng & tô màu cú pháp.
+- Sửa bố cục thẻ cuộc gọi (`Đã hủy cuộc gọi` không còn bị cắt mép phải), sửa viền nhãn `Bạn bè` trên header chat, chuyển Toast thông báo lên góc trên-phải kèm nút đóng `✕` và màu trạng thái ngữ nghĩa (không còn đè nút Gửi), sửa đồng bộ tên ứng dụng `Đăng nhập ctdozlite`, và khắc phục hàng loạt lỗi giao diện/UX khác.
+- Tích hợp đồng bộ tắt thông báo hai chiều theo chuẩn Zalo PC ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269)) và lưu toàn bộ tải về đúng thư mục `download_dir` đã cấu hình ([PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275)).
+- Dọn gọn kho mã nguồn (gỡ `web-bundle/`, `design-system/`, gom `re-notes/` vào `docs/re-notes/`).
 
 ## [0.1.6] - 2026-12-08
 

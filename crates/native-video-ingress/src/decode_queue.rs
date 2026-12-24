@@ -1,5 +1,3 @@
-// Bounded access-unit handoff with explicit reference-frame invalidation.
-
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -21,7 +19,6 @@ struct QueueState {
 pub struct DecodeQueue {
     /// True only after a decoder has produced a frame since the latest reset.
     pub synced: Arc<AtomicBool>,
-    // A short lock serializes producers with reset consumption; native decoding stays outside it.
     state: Mutex<QueueState>,
     ready: Condvar,
 }
@@ -63,10 +60,23 @@ impl DecodeQueue {
         self.synced.store(true, Ordering::Release);
         true
     }
-    /// Waits at most `timeout`, returning a pending reset before any next unit.
+
+    /// Publish a decoded frame only while no reset is pending.
+    /// The callback runs under the queue lock and must not block or reenter the queue.
+    pub fn commit_frame(&self, publish: impl FnOnce()) -> bool {
+        let state = self.lock();
+        if state.reset {
+            return false;
+        }
+        publish();
+        self.synced.store(true, Ordering::Release);
+        true
+    }
+
+    /// Waits at most `timeout` (capped at 100 ms so owner cancellation stays responsive),
+    /// returning a pending reset before any next unit.
     pub fn pop(&self, timeout: Duration) -> (bool, Option<Vec<u8>>) {
         let state = self.lock();
-        // The owner polls cancellation between pops; cap waits even if a caller asks for more.
         let timeout = timeout.min(Duration::from_millis(100));
         let mut state = match self.ready.wait_timeout_while(state, timeout, |state| {
             !state.reset && state.units.is_empty()
@@ -93,7 +103,6 @@ impl DecodeQueue {
         match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => {
-                // A panicked producer may have interrupted assembly; never reuse its references.
                 let mut state = poisoned.into_inner();
                 state.units.clear();
                 state.reset = true;

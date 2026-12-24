@@ -18,7 +18,6 @@ pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
-
 // ---------------------------------------------------------------------------
 // Client-Side Privacy Blocker (block outbound typing / delivered / seen)
 /// ---------------------------------------------------------------------------
@@ -123,6 +122,12 @@ pub struct Domains {
     /// `zpw_service_map_v3.label[0]` — `/api/archivedchat/*` and label endpoints.
     #[serde(default = "default_label")]
     pub label: String,
+    /// `zwid.api.zalo.me` — `/api/znoise` (`cmd 12390`) ID resolution for Sync V2.
+    #[serde(default = "default_zwid")]
+    pub zwid: String,
+    /// `zpw_service_map_v3.sync_action[0]` — `/api/sync_action/media` (`cmd 16213`).
+    #[serde(default = "default_sync_action")]
+    pub sync_action: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -170,6 +175,18 @@ fn default_label() -> String {
         .into()
 }
 
+fn default_zwid() -> String {
+    crate::endpoints::service("zwid")
+        .unwrap_or(crate::endpoints::ZWID)
+        .into()
+}
+
+fn default_sync_action() -> String {
+    crate::endpoints::service("sync_action")
+        .unwrap_or(crate::endpoints::SYNC_ACTION)
+        .into()
+}
+
 /// [O] `re-notes/02_chat_data.md`: `zpw_ws` = `wss://ws{1..8}-msg.chat.zalo.me`.
 fn default_ws() -> Vec<String> {
     (1..=8)
@@ -198,6 +215,8 @@ impl Default for Domains {
             voice_call: default_voice_call(),
             sticker: default_sticker(),
             label: default_label(),
+            zwid: default_zwid(),
+            sync_action: default_sync_action(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -296,15 +315,21 @@ impl Domains {
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
             ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                let allow_saved = !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
+                let allow_saved = !prev.is_empty()
+                    && (key != "label" || is_valid_label_host(&prev))
+                    && (key != "zwid" || crate::endpoints::is_trusted_zalo_cookie_host(&prev));
                 if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
                 *slot = v.into();
             }
+        }
+        if !crate::endpoints::is_trusted_zalo_cookie_host(&self.sync_action) {
+            self.sync_action = default_sync_action();
         }
     }
 
@@ -322,10 +347,14 @@ impl Domains {
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
             ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
+            ("sync_action", &mut self.sync_action),
         ] {
             let mut urls = map.get(key).map(all_urls).unwrap_or_default();
             if key == "label" {
                 urls.retain(|u| is_valid_label_host(u));
+            } else if matches!(key, "zwid" | "sync_action") {
+                urls.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
             }
             if !urls.is_empty() {
                 self.service_map_candidates.insert(key.into(), urls.clone());
@@ -334,7 +363,12 @@ impl Domains {
                 continue;
             };
             let verified = crate::endpoints::service(key).is_some();
-            if !verified || slot.is_empty() || (key == "label" && !is_valid_label_host(slot)) {
+            if !verified
+                || slot.is_empty()
+                || key == "sync_action"
+                || (key == "label" && !is_valid_label_host(slot))
+                || (key == "zwid" && !crate::endpoints::is_trusted_zalo_cookie_host(slot))
+            {
                 *slot = v;
             }
         }
@@ -364,6 +398,8 @@ impl Domains {
             "voice_call" => &self.voice_call,
             "sticker" => &self.sticker,
             "label" => &self.label,
+            "zwid" => &self.zwid,
+            "sync_action" => &self.sync_action,
             "auth" => &self.auth,
             "wpa_chat" => &self.wpa_chat,
             _ => "",
@@ -414,8 +450,24 @@ impl Domains {
         if canonical == "group_poll" {
             push_unique_host(&mut list, &self.group);
         }
+        if canonical == "auth" {
+            push_unique_host(&mut list, crate::endpoints::AUTH);
+            push_unique_host(&mut list, &self.wpa_chat);
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "zwid" {
+            push_unique_host(&mut list, &self.profile);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
+        if canonical == "sync_action" {
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
         if canonical == "wpa_chat" {
             push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "voice_call" {
+            push_unique_host(&mut list, crate::endpoints::VOICE_CALL_FALLBACK);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
         }
         if canonical == "label" {
             list.retain(|u| is_valid_label_host(u));
@@ -434,6 +486,11 @@ impl Domains {
         };
         let trimmed = host.trim().trim_end_matches('/');
         if canonical == "label" && !is_valid_label_host(trimmed) {
+            return;
+        }
+        if matches!(canonical, "zwid" | "sync_action")
+            && !crate::endpoints::is_trusted_zalo_cookie_host(trimmed)
+        {
             return;
         }
         if !trimmed.is_empty() {
@@ -590,6 +647,7 @@ pub struct SavedSession {
 #[derive(Clone)]
 pub struct Session {
     pub http: Client,
+    download_http: Client,
     pub jar: Arc<Jar>,
     pub domains: Domains,
     pub imei: String,
@@ -614,6 +672,10 @@ pub struct Session {
 }
 
 /// Normalize and validate a proxy URL string (`http://`, `https://`, `socks5://`, `socks5h://`, or `host:port`, #64).
+///
+/// The result is canonical (SOCKS ports explicit) and is accepted by both parsers `reqwest`
+/// uses: `url::Url` when the proxy is built and `http::Uri` when the connector matches it. A
+/// URL only the first accepts would make `reqwest` silently connect directly, so it is refused.
 pub fn normalize_proxy_url(raw: &str) -> Result<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -624,18 +686,72 @@ pub fn normalize_proxy_url(raw: &str) -> Result<Option<String>> {
     } else {
         format!("http://{trimmed}")
     };
-    let parsed = reqwest::Url::parse(&with_scheme)
+    let mut parsed = reqwest::Url::parse(&with_scheme)
         .map_err(|e| anyhow::anyhow!("Định dạng Proxy không hợp lệ ({e})"))?;
-    let scheme = parsed.scheme();
-    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+    let scheme = parsed.scheme().to_string();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
         bail!("Giao thức Proxy không được hỗ trợ: '{scheme}://' (chỉ hỗ trợ http://, https://, socks5://)");
     }
-    if parsed.host_str().unwrap_or("").is_empty() {
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() {
         bail!("Địa chỉ Proxy thiếu tên miền hoặc IP máy chủ");
     }
-    let _ = reqwest::Proxy::all(with_scheme.as_str())
+    let is_ipv6 = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+    if !is_ipv6
+        && !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        bail!("Tên máy chủ Proxy chứa ký tự không hợp lệ");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/") {
+        bail!("Địa chỉ Proxy chỉ gồm giao thức, máy chủ và cổng");
+    }
+    if parsed.port().is_none() && scheme.starts_with("socks5") && parsed.set_port(Some(1080)).is_err() {
+        bail!("Địa chỉ Proxy không hợp lệ");
+    }
+    let mut canonical = String::from(parsed);
+    if canonical.ends_with('/') {
+        canonical.pop();
+    }
+    if !proxy_uri_accepted_by_connector(&canonical) {
+        bail!("Địa chỉ Proxy không hợp lệ với bộ kết nối (kiểm tra tên máy chủ và cổng)");
+    }
+    let _ = reqwest::Proxy::all(canonical.as_str())
         .map_err(|e| anyhow::anyhow!("Không tạo được cấu hình Proxy: {e}"))?;
-    Ok(Some(with_scheme))
+    Ok(Some(canonical))
+}
+
+/// Mirror of the check `reqwest`'s connector (hyper-util's proxy matcher) applies to the
+/// proxy URL: it must parse as an `http::Uri` with a supported scheme and an authority, and
+/// rebuild without the user info. When it does not, `reqwest` drops the proxy without error.
+fn proxy_uri_accepted_by_connector(canonical: &str) -> bool {
+    use tokio_tungstenite::tungstenite::http::Uri;
+    let Ok(uri) = canonical.parse::<Uri>() else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme().cloned() else {
+        return false;
+    };
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let host_port = authority
+        .as_str()
+        .split_once('@')
+        .map_or(authority.as_str(), |(_, hp)| hp);
+    Uri::builder()
+        .scheme(scheme)
+        .authority(host_port)
+        .path_and_query("/")
+        .build()
+        .is_ok_and(|u| u.host().is_some_and(|h| !h.is_empty()))
 }
 
 /// Mask `user:password@` credentials in a proxy URL so secrets never appear in logs or status text (#64).
@@ -660,32 +776,92 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_with_redirect(jar, proxy_url, reqwest::redirect::Policy::default())
+}
+
+fn build_http_client_with_redirect(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<Client> {
+    build_http_client_inner(jar, proxy_url, redirect, Some(std::time::Duration::from_secs(35)))
+}
+
+/// Shared builder; `total_timeout: None` leaves the whole request unbounded (downloads bound
+/// each read themselves, see [`crate::download`]).
+fn build_http_client_inner(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+    total_timeout: Option<std::time::Duration>,
+) -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
     default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
     let mut builder = Client::builder()
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
+        .redirect(redirect)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(35))
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
         );
-    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(norm) = normalize_proxy_url(raw_proxy)? {
-            let mut proxy = reqwest::Proxy::all(&norm)?;
-            if let Ok(parsed) = reqwest::Url::parse(&norm) {
-                let user = parsed.username();
-                if !user.is_empty() {
-                    let pass = parsed.password().unwrap_or("");
-                    proxy = proxy.basic_auth(user, pass);
-                }
-            }
-            builder = builder.proxy(proxy);
-        }
+    builder = match account_proxy(proxy_url) {
+        Ok(Some(proxy)) => builder.proxy(proxy),
+        Ok(None) => builder,
+        Err(_) => builder.proxy(reqwest::Proxy::all(BLOCKED_PROXY)?),
+    };
+    if let Some(total) = total_timeout {
+        builder = builder.timeout(total);
     }
     Ok(builder.build()?)
+}
+
+/// Proxy used by a session whose configured proxy cannot be used: nothing can accept a
+/// connection on port 0, so every request fails instead of going direct.
+const BLOCKED_PROXY: &str = "http://127.0.0.1:0";
+
+/// Shown when the saved proxy cannot be used and the account's connections are blocked.
+pub const PROXY_BLOCKED_NOTICE: &str =
+    "Proxy đã lưu không hợp lệ nên tài khoản đang bị chặn kết nối. Hãy sửa hoặc xóa Proxy trong Cài đặt.";
+
+/// True when `proxy_url` is set but cannot be used: the session is blocked, not direct.
+pub fn proxy_setting_blocked(proxy_url: Option<&str>) -> bool {
+    proxy_url
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && normalize_proxy_url(p).is_err())
+}
+
+/// The `reqwest` proxy for an account's proxy setting, `None` when it is empty.
+fn account_proxy(proxy_url: Option<&str>) -> Result<Option<reqwest::Proxy>> {
+    let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(norm) = normalize_proxy_url(raw_proxy)? else {
+        return Ok(None);
+    };
+    let mut proxy = reqwest::Proxy::all(&norm)?;
+    if let Ok(parsed) = reqwest::Url::parse(&norm) {
+        let user = parsed.username();
+        if !user.is_empty() {
+            let pass = parsed.password().unwrap_or("");
+            proxy = proxy.basic_auth(user, pass);
+        }
+    }
+    Ok(Some(proxy))
+}
+
+/// Builder for a short-lived client working for an account: it goes through the account's
+/// proxy. An unusable proxy is an error, so such a request never silently goes direct.
+pub fn proxied_client_builder(proxy_url: Option<&str>) -> Result<reqwest::ClientBuilder> {
+    let builder = Client::builder();
+    Ok(match account_proxy(proxy_url)? {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    })
 }
 
 /// `error_code` values Zalo answers when the stored credentials are no longer usable.
@@ -784,10 +960,18 @@ impl Session {
         let env_proxy = std::env::var("ZALO_PROXY")
             .or_else(|_| std::env::var("CTDOZLITE_PROXY"))
             .ok()
-            .and_then(|v| normalize_proxy_url(&v).ok().flatten());
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| normalize_proxy_url(&v).ok().flatten().unwrap_or(v));
         let http = build_http_client(&jar, env_proxy.as_deref())?;
+        let download_http = build_http_client_with_redirect(
+            &jar,
+            env_proxy.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         Ok(Self {
             http,
+            download_http,
             jar,
             domains: Domains::default(),
             imei: random_imei(),
@@ -812,11 +996,45 @@ impl Session {
             None => None,
         };
         self.http = build_http_client(&self.jar, norm.as_deref())?;
+        self.download_http = build_http_client_with_redirect(
+            &self.jar,
+            norm.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         self.proxy_url = norm.clone();
         if let Some(sek) = self.effective_zpw_sek() {
             self.set_zpw_sek(sek);
         }
         Ok(norm)
+    }
+
+    /// Apply a saved (not user-typed) proxy setting. A non-empty value that cannot be used
+    /// leaves the session blocked, never direct: `proxy_url` keeps the raw value, so the socket
+    /// route and every proxied client report a configuration error, and the session's own
+    /// clients point at a proxy that refuses every connection. The error is returned so the
+    /// caller can tell the user. An empty value means direct.
+    pub fn restore_proxy(&mut self, raw: &str) -> Result<()> {
+        let err = match self.set_proxy(Some(raw)) {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        let raw = raw.trim().to_string();
+        self.http = build_http_client(&self.jar, Some(&raw))?;
+        self.download_http = build_http_client_with_redirect(
+            &self.jar,
+            Some(&raw),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
+        self.proxy_url = Some(raw);
+        if let Some(sek) = self.effective_zpw_sek() {
+            self.set_zpw_sek(sek);
+        }
+        Err(err)
+    }
+
+    /// True when a proxy is configured but cannot be used (see [`Session::restore_proxy`]).
+    pub fn proxy_blocked(&self) -> bool {
+        proxy_setting_blocked(self.proxy_url.as_deref())
     }
 
     /// Extract active `zpw_sek` from `self.zpw_sek`, `self.login`, or cookies captured in `self.jar`
@@ -917,6 +1135,7 @@ impl Session {
             "https://tt-sticker-wpa.chat.zalo.me",
             "https://tt-sticker-wpa.zaloapp.com",
             "https://sticker-wpa.chat.zalo.me",
+            crate::endpoints::VOICE_CALL_FALLBACK,
             &self.domains.auth,
             &self.domains.chat,
             &self.domains.conversation,
@@ -941,6 +1160,14 @@ impl Session {
             if let Ok(url) = reqwest::Url::parse(&self.domains.label) {
                 let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        for host in [&self.domains.zwid, &self.domains.sync_action] {
+            if crate::endpoints::is_trusted_zalo_cookie_host(host) {
+                if let Ok(url) = reqwest::Url::parse(host) {
+                    let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                    self.jar.add_cookie_str(&cookie, &url);
+                }
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
@@ -1099,6 +1326,13 @@ impl Session {
         if let Ok(c) = build_http_client(&self.jar, self.proxy_url.as_deref()) {
             self.http = c;
         }
+        if let Ok(c) = build_http_client_with_redirect(
+            &self.jar,
+            self.proxy_url.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        ) {
+            self.download_http = c;
+        }
     }
 
     /// Save the authenticated session to disk so subsequent runs can restore it without re-authenticating.
@@ -1118,8 +1352,9 @@ impl Session {
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
         };
-        let text = serde_json::to_string_pretty(&saved)?;
-        crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&saved)?);
+        let sealed = crate::session_vault::seal_session_json(&plain)?;
+        crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed)?;
         Ok(())
     }
 
@@ -1145,12 +1380,20 @@ impl Session {
     /// Load a previously saved session from disk and restore cookies, keys, and endpoints.
     pub fn load_from_file(&mut self, path: &str) -> Result<()> {
         use base64::Engine;
-        let text = std::fs::read_to_string(path)?;
-        let saved: SavedSession = serde_json::from_str(&text)?;
-
+        let raw = std::fs::read_to_string(path)?;
+        let opened = crate::session_vault::open_session_json(&raw)?;
+        let saved: SavedSession = serde_json::from_str(opened.plaintext.as_str())?;
+        if opened.was_legacy_plaintext {
+            if let Ok(sealed) = crate::session_vault::seal_session_json(opened.plaintext.as_bytes())
+            {
+                let _ = crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed);
+            }
+        }
         if self.proxy_url.is_none() {
             if let Some(ref p) = saved.proxy_url {
-                let _ = self.set_proxy(Some(p));
+                if self.restore_proxy(p).is_err() {
+                    crate::logger::log_sync("session restore: saved proxy unusable, connections blocked");
+                }
             }
         }
         self.imei = if saved.imei.len() == 69 {
@@ -1160,11 +1403,12 @@ impl Session {
         };
         // Session cũ lưu "DESKTOP" cứng (macOS không có COMPUTERNAME) — thay bằng
         // hostname thật để phone hiển thị/match đúng tên máy khi sync.
-        self.computer_name = if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
-            Self::real_computer_name()
-        } else {
-            saved.computer_name
-        };
+        self.computer_name =
+            if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
+                Self::real_computer_name()
+            } else {
+                saved.computer_name
+            };
         self.domains = saved.domains;
         // Older sessions stored the long-polling hosts in `chat` / `conversation`
         // when `zpw_chts_new` / `zpw_ctrs_new` overwrote the REST domains. Rescind
@@ -1241,6 +1485,7 @@ impl Session {
             serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.to_string()));
 
         let doc = serde_json::json!({
+            "_warning": "This dump contains session data (Zalo API responses). Do not share it.",
             "method": method,
             // `dump_raw` keeps the full URL so a signature mismatch can be reproduced
             // offline. Only use it on a throwaway account.
@@ -1302,7 +1547,20 @@ impl Session {
                 .iter()
                 .filter_map(|x| x.as_str())
                 .map(|s| s.trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
+                .filter(|s| {
+                    s.starts_with("wss://")
+                        && reqwest::Url::parse(s).ok().is_some_and(|u| {
+                            u.host_str().is_some_and(|h| {
+                                let h = h.to_ascii_lowercase();
+                                h == "zalo.me"
+                                    || h.ends_with(".zalo.me")
+                                    || h == "zaloapp.com"
+                                    || h.ends_with(".zaloapp.com")
+                                    || h == "zdn.vn"
+                                    || h.ends_with(".zdn.vn")
+                            })
+                        })
+                })
                 .collect();
             if !list.is_empty() {
                 self.domains.ws = list;
@@ -1333,7 +1591,10 @@ impl Session {
         if err.downcast_ref::<SessionError>().is_some() {
             return false;
         }
-        if err.downcast_ref::<reqwest::Error>().is_some() {
+        if err
+            .chain()
+            .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+        {
             return true;
         }
         let msg = err.to_string();
@@ -1387,6 +1648,45 @@ impl Session {
         }
         Err(last_err
             .unwrap_or_else(|| anyhow::anyhow!("no host candidates for endpoint {endpoint}")))
+    }
+
+    /// Ordered candidate hosts for `endpoint` with failover.
+    pub fn candidates(&self, endpoint: &str) -> Vec<String> {
+        self.domains.candidates(endpoint)
+    }
+
+    /// Shared HTTP client configured with [`crate::endpoints::trusted_zalo_redirect_policy`]
+    /// so 30x redirects cannot leak `zpw_sek` / `zpw_uin` cookies to non-Zalo hosts.
+    pub fn trusted_download_client(&self) -> &Client {
+        &self.download_http
+    }
+
+    /// Client for attachment downloads: the session's cookies and proxy, a connect timeout,
+    /// redirect-safe Zalo host policy, and no total deadline, so a large file on a slow line
+    /// is not cut off after 35 s.
+    pub fn download_client(&self) -> Result<Client> {
+        build_http_client_inner(
+            &self.jar,
+            self.proxy_url.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+            None,
+        )
+    }
+
+    /// Build a `GET` request for a trusted Zalo download URL (`msgUrl`, `BackupReady.url`, etc.)
+    /// using the redirect-safe download client and an explicit request `timeout`.
+    ///
+    /// Rejects any URL that fails [`crate::endpoints::is_trusted_zalo_download_url`] before
+    /// attaching session cookies.
+    pub fn build_trusted_download_request(
+        &self,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<reqwest::RequestBuilder> {
+        if !crate::endpoints::is_trusted_zalo_download_url(url) {
+            bail!("untrusted download URL rejected by Zalo host allowlist");
+        }
+        Ok(self.download_http.get(url).timeout(timeout))
     }
 
     /// Perform a `GET` request against `endpoint` with multi-candidate host failover (#27).
@@ -1458,11 +1758,11 @@ impl Session {
         let text = resp.text().await?;
         crate::logger::log_request(
             "POST(multipart)",
-            url,
+            &url_host_and_path(url),
             Some(status.as_u16()),
             latency_ms,
             &format!("[{field_name}: {safe_name} ({} bytes)]", file_bytes.len()),
-            Some(&text),
+            Some(&byte_count_preview(&text)),
             if status.is_success() {
                 None
             } else {
@@ -1470,7 +1770,7 @@ impl Session {
             },
         );
         if !status.is_success() {
-            anyhow::bail!("HTTP {status} from {url}: {}", truncate(&text, 300));
+            anyhow::bail!("HTTP {status} from {} ({} bytes)", url_host_and_path(url), text.len());
         }
         if text.trim().is_empty() {
             return Ok(serde_json::json!({ "error_code": 0, "data": null }));
@@ -1486,10 +1786,10 @@ impl Session {
             let method = m.as_str().to_string();
             crate::logger::log_request(
                 &method,
-                url,
+                &url_host_and_path(url),
                 Some(200),
                 0,
-                body.as_deref().unwrap_or(""),
+                &byte_count_preview(body.as_deref().unwrap_or("")),
                 Some(r#"{"error_code":0,"error_message":"Blocked by Privacy Guard","data":{}}"#),
                 None,
             );
@@ -1514,49 +1814,59 @@ impl Session {
             }
         }
         let method = m.as_str().to_string();
-        let mut rb = self.http.request(m, url);
-        if let Some(sek) = self.effective_zpw_sek() {
-            self.seed_zpw_sek_cookies(&sek);
-            let is_zalo_host = reqwest::Url::parse(url)
-                .map(|u| {
-                    u.host_str()
-                        .map(|h| {
-                            h == "zalo.me"
-                                || h.ends_with(".zalo.me")
-                                || h == "zaloapp.com"
-                                || h.ends_with(".zaloapp.com")
-                        })
-                        .unwrap_or(false)
-                })
-                .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
-            if is_zalo_host {
-                rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
-                rb = rb.header("zpw_sek", &sek);
-                rb = rb.header("Origin", "https://chat.zalo.me");
-                rb = rb.header("Referer", "https://chat.zalo.me/");
+        let build_request = || {
+            let mut rb = self.http.request(m.clone(), url);
+            if let Some(sek) = self.effective_zpw_sek() {
+                self.seed_zpw_sek_cookies(&sek);
+                let is_zalo_host = reqwest::Url::parse(url)
+                    .map(|u| {
+                        u.host_str()
+                            .map(|h| {
+                                h == "zalo.me"
+                                    || h.ends_with(".zalo.me")
+                                    || h == "zaloapp.com"
+                                    || h.ends_with(".zaloapp.com")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
+                if is_zalo_host {
+                    rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
+                    rb = rb.header("zpw_sek", &sek);
+                    rb = rb.header("Origin", "https://chat.zalo.me");
+                    rb = rb.header("Referer", "https://chat.zalo.me/");
+                }
+            }
+            if let Some(b) = &body {
+                rb = rb
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(b.clone());
+            }
+            rb
+        };
+        let mut resp_result = build_request().send().await;
+        if let Err(ref e) = resp_result {
+            if m == Method::GET && !e.is_timeout() && !e.is_redirect() && !e.is_status() {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                resp_result = build_request().send().await;
             }
         }
-        if let Some(b) = &body {
-            rb = rb
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(b.clone());
-        }
-        let resp_result = rb.send().await;
         let latency_ms = start.elapsed().as_millis();
 
         let resp = match resp_result {
             Ok(r) => r,
             Err(e) => {
+                let err_chain = format_reqwest_error_chain(&e);
                 crate::logger::log_request(
                     &method,
-                    url,
+                    &url_host_and_path(url),
                     None,
                     latency_ms,
-                    body.as_deref().unwrap_or(""),
+                    &byte_count_preview(body.as_deref().unwrap_or("")),
                     None,
-                    Some(&e.to_string()),
+                    Some(&err_chain),
                 );
-                return Err(e.into());
+                return Err(anyhow::Error::new(e.without_url()).context(err_chain));
             }
         };
 
@@ -1578,16 +1888,16 @@ impl Session {
 
         crate::logger::log_request(
             &method,
-            url,
+            &url_host_and_path(url),
             Some(status.as_u16()),
             latency_ms,
-            body.as_deref().unwrap_or(""),
-            Some(&text),
+            &byte_count_preview(body.as_deref().unwrap_or("")),
+            Some(&byte_count_preview(&text)),
             err_str.as_deref(),
         );
 
         if is_err {
-            bail!("HTTP {status} from {url}: {}", truncate(&text, 300));
+            bail!("HTTP {status} from {} ({} bytes)", url_host_and_path(url), text.len());
         }
         if text.trim().is_empty() {
             // Long-polling endpoints (`p4-msg-chat.zaloapp.com`) return HTTP 200 with an empty body `""`
@@ -1607,14 +1917,14 @@ impl Session {
                 .unwrap_or("");
             crate::logger::log_request(
                 &method,
-                url,
+                &url_host_and_path(url),
                 Some(status.as_u16()),
                 latency_ms,
-                body.as_deref().unwrap_or(""),
-                Some(&text),
+                &byte_count_preview(body.as_deref().unwrap_or("")),
+                Some(&byte_count_preview(&text)),
                 Some(&format!("server error {code}: {msg}")),
             );
-            return Err(SessionError::new(code, msg).at(url).into());
+            return Err(SessionError::new(code, msg).at(url_host_and_path(url)).into());
         }
         Ok(v)
     }
@@ -1662,6 +1972,61 @@ impl Session {
             }
         }
     }
+
+    /// Bail if the session has not completed login yet.
+    pub fn ensure_logged_in(&self) -> Result<()> {
+        if self.login.is_none() {
+            bail!("chưa đăng nhập");
+        }
+        Ok(())
+    }
+
+    /// Convert a non-zero `error_code` payload into [`SessionError`].
+    pub fn check_api_error(resp: Value) -> Result<Value> {
+        if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = resp
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(SessionError::new(code, msg).into());
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Decrypt an encrypted response envelope using the current session key.
+    pub async fn decrypt_session(&self, resp: Value) -> Value {
+        self.maybe_decrypt(resp, self.session_key_bytes()).await
+    }
+
+    /// Encode `body` with the session cipher, `POST` form `params=...` to `url`, and decrypt.
+    pub async fn post_encoded(&self, url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let resp = self.post_form(url, format!("params={params}")).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::post_encoded`] and fails on any non-zero `error_code`.
+    pub async fn post_encoded_checked(&self, url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.post_encoded(url, body).await?)
+    }
+
+    /// Encode `body`, append `common_params()` + `params=...` to `base_url`, `GET`, and decrypt.
+    pub async fn get_encoded(&self, base_url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}{}&params={params}", self.common_params());
+        let resp = self.get(&url).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::get_encoded`] and fails on any non-zero `error_code`.
+    pub async fn get_encoded_checked(&self, base_url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.get_encoded(base_url, body).await?)
+    }
 }
 
 /// Build `{a:1,b:"x"}` maps tersely.
@@ -1673,13 +2038,53 @@ pub fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
+/// `host/path` of a URL with scheme, user info, query and fragment removed, for logs
+/// and error strings. The query of Zalo API calls carries encrypted params and
+/// session values, so it is never kept.
+pub fn url_host_and_path(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => format!("{}{}", u.host_str().unwrap_or(""), u.path()),
+        Err(_) => "<invalid url>".to_string(),
+    }
+}
+
+fn byte_count_preview(text: &str) -> String {
+    format!("[{} bytes]", text.len())
+}
+
 /// Strip anything that could be a credential before a URL lands in a dump file.
 pub fn redact_url(url: &str) -> String {
     const SENSITIVE: &[&str] = &[
-        "password", "passw", "zpw_sek", "zpw_enk", "cookie", "token", "signkey", "params", "imei",
+        "password",
+        "passw",
+        "zpw_sek",
+        "zpw_enk",
+        "cookie",
+        "token",
+        "signkey",
+        "params",
+        "imei",
+        "computer_name",
     ];
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
+    let masked = if let Some(scheme_pos) = url.find("://") {
+        let auth_start = scheme_pos + 3;
+        let rest = &url[auth_start..];
+        let path_sep = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..path_sep];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!(
+                "{}***:***{}",
+                &url[..auth_start],
+                &rest[at_pos..]
+            )
+        } else {
+            url.to_string()
+        }
+    } else {
+        url.to_string()
+    };
+    let Some((base, query)) = masked.split_once('?') else {
+        return masked;
     };
     let cleaned: Vec<String> = query
         .split('&')
@@ -1720,6 +2125,65 @@ pub fn truncate(s: &str, n: usize) -> String {
     } else {
         let t: String = s.chars().take(n).collect();
         format!("{t}…")
+    }
+}
+
+/// Format the root cause chain of a `reqwest::Error` with URL query credentials redacted.
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = cur {
+        let piece = redact_urls_in_text(&source.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+        cur = source.source();
+    }
+    if parts.is_empty() {
+        return redact_urls_in_text(&err.to_string());
+    }
+    parts.join(": ")
+}
+
+/// Redact any `http(s)://`, `socks5(h)://`, or `ws(s)://` URLs inside free-form error text.
+pub fn redact_urls_in_text(text: &str) -> String {
+    const SCHEMES: &[&str] = &[
+        "https://",
+        "http://",
+        "socks5h://",
+        "socks5://",
+        "wss://",
+        "ws://",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = SCHEMES.iter().filter_map(|s| rest.find(s)).min() {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        out.push_str(&redact_url(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format an `anyhow::Error` concisely with its cause chain and URL query credentials redacted.
+pub fn format_transport_error(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let piece = redact_urls_in_text(&cause.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+    }
+    if parts.is_empty() {
+        redact_urls_in_text(&err.to_string())
+    } else {
+        parts.join(": ")
     }
 }
 

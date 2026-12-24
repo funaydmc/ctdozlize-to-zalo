@@ -925,9 +925,24 @@ impl<'a> TuiApp<'a> {
             let _ = crate::store::persist_threads(st, threads);
         } else {
             #[cfg(not(test))]
-            if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                let _ = crate::store::persist_threads(&mut st, threads);
-                self.store = Some(st);
+            {
+                let uin = self
+                    .session
+                    .login
+                    .as_ref()
+                    .map(|l| l.uin.as_str())
+                    .unwrap_or("");
+                if crate::account_manager::is_safe_uin(uin) {
+                    crate::chat::with_account_storage_lock(|| {
+                        let db_path = crate::store::db_path_for_account(uin);
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db_path) {
+                            if st.ensure_storage_owner(uin).is_ok() {
+                                let _ = crate::store::persist_threads(&mut st, threads);
+                            }
+                            self.store = Some(st);
+                        }
+                    });
+                }
             }
             #[cfg(test)]
             let _ = threads;
@@ -953,12 +968,20 @@ impl<'a> TuiApp<'a> {
     fn persist_async(&self) {
         #[cfg(not(test))]
         {
+            let uin = self
+                .session
+                .login
+                .as_ref()
+                .map(|l| l.uin.clone())
+                .unwrap_or_default();
+            if !crate::account_manager::is_safe_uin(&uin) {
+                return;
+            }
             let snapshot = self.threads.clone();
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                        let _ = crate::store::persist_threads(&mut st, &snapshot);
-                    }
+                    let _ = crate::chat::persist_account_threads_to_db(&uin, &snapshot, true);
+                    crate::chat::save_threads_cache_for(&uin, &snapshot);
                 })
                 .await;
             });
@@ -2972,7 +2995,7 @@ impl<'a> TuiApp<'a> {
                         "🚀 Có bản cập nhật mới v{} trên GitHub (hiện tại: v{}) — chạy --check-update hoặc mở GUI để cập nhật",
                         info.latest_version, info.current_version
                     );
-                    crate::updater::notify_os_new_update(
+                    crate::updater::notify_os_new_update_detached(
                         &info.latest_version,
                         &info.current_version,
                         &info.release_title,
@@ -3027,11 +3050,16 @@ async fn run_loop(
         let s_ws = app.session_clone();
         let tx_ws = app.bg_tx.clone();
         tokio::spawn(async move {
-            let mut rx = crate::socket::spawn(s_ws);
+            let (mut rx, status) = crate::socket::spawn_with_status(s_ws);
             while let Some(ev) = rx.recv().await {
                 if ev.is_chat_ish() {
                     let _ = tx_ws.send(BgEvent::WsFrameReceived);
                 }
+            }
+            if matches!(*status.borrow(), crate::socket::LinkStatus::AuthRejected { .. }) {
+                let _ = tx_ws.send(BgEvent::SyncStatus(
+                    "Máy chủ Zalo từ chối phiên đăng nhập, hãy đăng nhập lại".into(),
+                ));
             }
         });
     }

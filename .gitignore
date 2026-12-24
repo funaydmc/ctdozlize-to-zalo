@@ -72,13 +72,15 @@ book/
 docs/superpowers/
 
 # Local agent tooling & skill kit (machine-specific, symlinked paths)
-.claude/
+.claude/*
+!.claude/skills/
 .omp/
-.agents/
+.agents/*
+!.agents/skills/
 .opencode/
 .engineered-config.json
 .scratch/
-skills/
+/skills/
 skills-lock.json
 
 # Temporary, log and backup files
@@ -88,7 +90,12 @@ skills-lock.json
 *.log.*
 src.bak*
 *.zip
+!registry/packages/*.zip
 .env
+extensions_state.json
+extensions/
+themes/
+plugin/
 
 # Python bytecode
 __pycache__/
